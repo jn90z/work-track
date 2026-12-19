@@ -1,6 +1,6 @@
 # Work Track
 
-**Version 0.4.0** — a straightforward, read-only Windows file activity browser for engineering folders, mapped network drives and local drives.
+**Version 0.5.0** — a straightforward, read-only Windows file activity browser for engineering folders, mapped network drives and local drives.
 
 ## How to use
 
@@ -8,7 +8,7 @@
 2. Double-click **Start-Work-Track.cmd** (Windows PowerShell 5.1).
 3. Enter or browse to the network folder, for example `X:\Engineering` or `\\server\share\Engineering`.
 4. Select the **From** and **To** dates using the calendar dropdowns, then click **Scan**.
-5. Matching files appear while enumeration is running. Ownership and document metadata are filled in afterward; pending fields are marked. When scanning finishes, click a column to sort, optionally filter by type or search, and export the displayed records to CSV.
+5. Matching files appear while enumeration is running. Ownership and document metadata are filled in afterward; pending fields are marked. When scanning finishes, click a column to sort, optionally filter by type or search, and export the displayed records to an Excel workbook or CSV.
 
 Both selected dates are inclusive, using the local Windows calendar and time zone. The default is the most recent 30 calendar days including today. All accessible subfolders are included; junctions and other reparse entries are skipped to avoid loops and unexpected traversal.
 
@@ -37,7 +37,22 @@ A correlated write is evidence of a file-write operation, not proof of a complet
 
 ## Export
 
-**Export CSV** writes the currently displayed rows to a new file, with exact byte sizes, local and UTC timestamps, full paths, and detailed owner, audit and Office evidence. Export uses UTF-8 with BOM and neutralizes formula-like text fields for safer Excel review. Existing files are never overwritten.
+Click **Export report...** and select Excel workbook (.xlsx, default) or CSV (.csv). No installation of Excel or third-party reporting package is required to create either format. Exports use the current sorted/filtered, completed scan results without additional reads from the scanned share.
+
+The formatted Excel report includes six worksheets:
+
+| Worksheet | Contents |
+| --- | --- |
+| Summary | Date range, scanned folder, filters, counts, attribution coverage, scan status and warnings |
+| Files | Every exported file and all owner, timestamp and writer evidence fields |
+| By editor | File count and share by last-saved-by candidate **and evidence source**, including Unknown |
+| By folder | File counts and total bytes by exact parent folder |
+| By extension | File counts and total bytes by file type |
+| Issues | Retained issue details from the entire scan, even when results are filtered |
+
+Details and breakdowns have frozen headers and filterable columns. Dates and ordinary file sizes are numeric Excel cells; integers beyond Excel's 15-digit precision are exact text. Summary counts are a fixed snapshot, not formulas that recalculate when you edit or filter a workbook. Excel export supports up to 1,048,571 file rows; use CSV for larger exports. Unknown writers are never attributed to a file owner.
+
+**CSV** writes the currently displayed rows to a new file, with exact byte sizes, local and UTC timestamps, full paths, and detailed owner, audit and Office evidence. Export uses UTF-8 with BOM and neutralizes formula-like text fields for safer Excel review. Existing files are never overwritten.
 
 ### Command line (optional)
 
@@ -45,7 +60,13 @@ A correlated write is evidence of a file-write operation, not proof of a complet
 .\Work-Track.ps1 -Path 'X:\Engineering' -From '2026-11-01' -To '2026-11-30' -CsvPath '.\November.csv'
 ```
 
-Omit `-CsvPath` to open the GUI with the supplied folder and dates. Use `-NoOwner` or `-NoDocumentMetadata` for a quicker scan. `-MetadataWorkers 4` sets the bounded lookup concurrency (1–8; also available in Settings). Existing headless `-Mode Before` and `-Mode All` remain supported for automation; the desktop app is date-range only. See `Get-Help .\Work-Track.ps1` for parameters.
+For a daily Excel report:
+
+```powershell
+.\Work-Track.ps1 -Path 'X:\Engineering' -From '2026-12-18' -To '2026-12-18' -ExcelPath '.\Daily.xlsx'
+```
+
+Omit both output parameters to open the GUI with the supplied folder and dates. Use `-NoOwner` or `-NoDocumentMetadata` for a quicker scan. `-MetadataWorkers 4` sets the bounded lookup concurrency (1–8; also available in Settings). Existing headless `-Mode Before` and `-Mode All` remain supported for automation; the desktop app is date-range only. See `Get-Help .\Work-Track.ps1` for parameters.
 
 ## Design and privacy
 
@@ -65,9 +86,10 @@ Omit `-CsvPath` to open the GUI with the supplied folder and dates. Use `-NoOwne
 powershell.exe -NoProfile -STA -File .\tests\Scanner.Tests.ps1
 powershell.exe -NoProfile -STA -File .\tests\WriterEvidence.Tests.ps1
 powershell.exe -NoProfile -STA -File .\tests\Performance.Tests.ps1
+powershell.exe -NoProfile -STA -File .\tests\ExcelReport.Tests.ps1
 ```
 
-GitHub Actions runs native scanning, date boundary, ownership, CSV, junction, cancellation, GUI construction, writer evidence, staged preview, metadata cancellation, worker bounds, concurrent issue collection, and serial/parallel equivalence tests. The local test fixture prints timing for 1 and 4 workers and enumeration-only mode; it is not an SMB benchmark. Live network performance, full interactive layout, and live audit access still require workstation testing.
+GitHub Actions runs native scanning, date boundary, ownership, CSV, junction, cancellation, GUI construction, writer evidence, staged preview, metadata cancellation, worker bounds, concurrent issue collection, and serial/parallel equivalence tests, and Excel package, details, totals, data types, attribution and empty-report tests. The Excel test generates a fictional sample workbook for review in the CI artifacts. The local test fixture prints timing for 1 and 4 workers and enumeration-only mode; it is not an SMB benchmark. Live network performance, full interactive layout, and live audit access still require workstation testing.
 
 ## License
 

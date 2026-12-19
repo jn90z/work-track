@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression
 $base = Split-Path -Parent $PSScriptRoot
 if (-not ('WorkTrack.Scanner' -as [type])) {
-    Add-Type -Path @((Join-Path $base 'src\Scanner.cs'), (Join-Path $base 'src\MainForm.cs'), (Join-Path $base 'src\WriterEvidence.cs')) `
+    Add-Type -Path @((Join-Path $base 'src\Scanner.cs'), (Join-Path $base 'src\MainForm.cs'), (Join-Path $base 'src\WriterEvidence.cs'), (Join-Path $base 'src\ExcelReport.cs')) `
         -ReferencedAssemblies @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll', 'System.Xml.dll', 'System.IO.Compression.dll')
 }
 function Assert-True([bool]$Condition, [string]$Message) {

@@ -111,7 +111,7 @@ namespace WorkTrack
             search.Name = "SearchResults"; search.AccessibleName = "Search results by file, folder, writer, owner or file type";
             toolbar.Controls.Add(LabelFor("Search"), 2, 0);
             search.Dock = DockStyle.Fill; toolbar.Controls.Add(search, 3, 0);
-            Setup(export, "Export CSV...", 110); toolbar.Controls.Add(export, 4, 0);
+            Setup(export, "Export report...", 110); toolbar.Controls.Add(export, 4, 0);
             Setup(issues, "View issues...", 108); toolbar.Controls.Add(issues, 5, 0);
             body.Controls.Add(toolbar, 0, 2);
 
@@ -452,11 +452,24 @@ namespace WorkTrack
         {
             if (result == null || stale || job != null) return;
             if (filterTimer.Enabled) { filterTimer.Stop(); FilterResults(); }
-            using (var dialog = new SaveFileDialog { Filter = "CSV report (*.csv)|*.csv", FileName = "WorkTrack-" + lastOptions.From.ToString("yyyyMMdd") +
-                "-" + lastOptions.To.ToString("yyyyMMdd") + "-" + DateTime.Now.ToString("HHmmss") + ".csv", OverwritePrompt = true })
+            using (var dialog = new SaveFileDialog { Filter = "Excel workbook (*.xlsx)|*.xlsx|CSV report (*.csv)|*.csv", DefaultExt = "xlsx", AddExtension = true, FileName = "WorkTrack-" + lastOptions.From.ToString("yyyyMMdd") +
+                "-" + lastOptions.To.ToString("yyyyMMdd") + "-" + DateTime.Now.ToString("HHmmss"), OverwritePrompt = true })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try { Reports.WriteFiles(dialog.FileName, visible); status.Text = "Exported " + visible.Count.ToString("N0") + " files"; }
+                try
+                {
+                    string ext = Path.GetExtension(dialog.FileName);
+                    if (String.Equals(ext, ".xlsx", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var type = fileType.SelectedItem as TypeChoice;
+                        string scope = "File type: " + (type == null || type.Extension == null ? "All" : type.Extension.Length == 0 ? "(no extension)" : type.Extension);
+                        if (search.Text.Trim().Length != 0) scope += "; search: " + search.Text.Trim();
+                        ExcelReports.Write(dialog.FileName, visible, lastOptions, result, scope);
+                    }
+                    else if (String.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase)) Reports.WriteFiles(dialog.FileName, visible);
+                    else throw new ArgumentException("Choose an .xlsx or .csv report filename.");
+                    status.Text = "Exported " + visible.Count.ToString("N0") + " files";
+                }
                 catch (Exception ex) { Error(ex.Message + "\nChoose a new report filename; existing files are never overwritten."); }
             }
         }
