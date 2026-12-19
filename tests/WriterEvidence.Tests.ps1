@@ -54,6 +54,8 @@ try {
     Assert-True ($office.DocumentModifiedUtc.ToString('yyyy-MM-dd') -eq '2026-12-01') 'Embedded timestamp distinct from file timestamp'
     Assert-True ($engineering.DocumentStatus -eq 'Unsupported format') 'Unsupported file never invents document identity'
     Assert-True ($office.AuditStatus -eq 'Audit not configured' -and [string]::IsNullOrEmpty($office.AuditWriter)) 'Owner or metadata never used as audited writer'
+    Assert-True ($office.SavedByCandidate -eq 'Office Display Name' -and $office.SavedByEvidence -eq 'Office metadata (unverified)') 'Candidate labeled as unverified Office metadata'
+    Assert-True ($engineering.SavedByCandidate -eq 'Unknown') 'Unknown candidate for arbitrary file without audit evidence'
 
     $settings = [WorkTrack.AuditOptions]::new('FILE01', 'D:\Shares\Engineering', '', 120)
     $write = [WorkTrack.AuditEvidence]::ParseWriteEvent((Event-Xml 'joe' 'S-1-5-21-1' 'D:\Shares\Engineering\design.dip' $stamp))
@@ -68,10 +70,16 @@ try {
     [WorkTrack.AuditEvidence]::Correlate($result, $root, $settings, [WorkTrack.AuditWrite[]]@($write, $append, $wrongPath, $wrongServer, $stale), [Threading.CancellationToken]::None)
     Assert-True ($engineering.AuditWriter -eq 'EXAMPLE\joe' -and $engineering.AuditRecordId -eq '101') 'Exact-path matching, timestamp window, server and newest same-account record'
     Assert-True ($engineering.AuditStatus -eq 'Correlated server write') 'Correlated evidence'
+    Assert-True ($engineering.SavedByCandidate -eq 'EXAMPLE\joe' -and $engineering.SavedByEvidence -eq 'Server write (correlated)') 'Candidate correctly prioritizes server evidence'
     Assert-True ($office.AuditStatus -eq 'No matching audited write' -and [string]::IsNullOrEmpty($office.AuditWriter)) 'Office display name not substituted'
     $conflict = [WorkTrack.AuditEvidence]::ParseWriteEvent((Event-Xml 'jane' 'S-1-5-21-2' 'D:\Shares\Engineering\design.dip' ($stamp.AddSeconds(1))))
     [WorkTrack.AuditEvidence]::Correlate($result, $root, $settings, [WorkTrack.AuditWrite[]]@($write, $conflict), [Threading.CancellationToken]::None)
     Assert-True ($engineering.AuditStatus -eq 'Conflicting audited accounts' -and [string]::IsNullOrEmpty($engineering.AuditWriter)) 'Conflicting accounts are not guessed'
+    Assert-True ($engineering.SavedByCandidate -eq 'Unknown' -and $engineering.SavedByEvidence -eq 'Audit conflict') 'Conflicting evidence remains unknown in the review column'
+    $officeA = [WorkTrack.AuditEvidence]::ParseWriteEvent((Event-Xml 'joe' 'S-1-5-21-1' 'D:\Shares\Engineering\quote.xlsx' $stamp))
+    $officeB = [WorkTrack.AuditEvidence]::ParseWriteEvent((Event-Xml 'jane' 'S-1-5-21-2' 'D:\Shares\Engineering\quote.xlsx' $stamp))
+    [WorkTrack.AuditEvidence]::Correlate($result, $root, $settings, [WorkTrack.AuditWrite[]]@($officeA, $officeB), [Threading.CancellationToken]::None)
+    Assert-True ($office.SavedByCandidate -eq 'Unknown' -and $office.DocumentLastSavedBy -eq 'Office Display Name') 'Conflicting audit accounts cannot be resolved by unverified document metadata'
     $missingLog = [WorkTrack.AuditOptions]::new('FILE01', 'D:\Shares\Engineering', (Join-Path $root 'missing.evtx'), 120)
     $options = [WorkTrack.ScanOptions]::new($root, [WorkTrack.ScanMode]::All, [datetime]::Today, [datetime]::Today, $false, $false, $missingLog)
     $unavailable = [WorkTrack.Scanner]::Run($options, [WorkTrack.ScanProgress]::new(), [Threading.CancellationToken]::None)

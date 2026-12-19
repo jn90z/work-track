@@ -9,477 +9,483 @@ using System.Windows.Forms;
 
 namespace WorkTrack
 {
+    // Daily workflow: select folder, select inclusive calendar dates, scan.
+    // Additional identity sources are configured only in Settings.
     public sealed class MainForm : Form
     {
         private readonly TextBox root = new TextBox(), search = new TextBox();
-        private readonly ComboBox mode = new ComboBox();
         private readonly DateTimePicker from = new DateTimePicker(), to = new DateTimePicker();
-        private readonly CheckBox owner = new CheckBox(), document = new CheckBox();
-        private readonly Button auditSettings = new Button();
-        private readonly Label auditStatus = new Label();
-        private AuditOptions audit;
-        private string auditClientRoot;
-        private readonly Button scan = new Button(), cancel = new Button(), browse = new Button(),
-            export = new Button(), issues = new Button(), copy = new Button(), locate = new Button(), apply = new Button();
-        private readonly ListView types = new ListView(), files = new ListView();
-        private readonly Label status = new Label(), summary = new Label(), folderStatus = new Label();
-        private readonly Label fromLabel = new Label(), toLabel = new Label();
-        private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+        private readonly ComboBox fileType = new ComboBox();
+        private readonly Button browse = new Button(), scan = new Button(), cancel = new Button(),
+            settings = new Button(), export = new Button(), issues = new Button();
+        private readonly ListView files = new ListView();
+        private readonly Label status = new Label(), scope = new Label(), progressText = new Label();
+        private readonly System.Windows.Forms.Timer pollTimer = new System.Windows.Forms.Timer(),
+            filterTimer = new System.Windows.Forms.Timer();
+        private readonly List<FileRecord> visible = new List<FileRecord>();
+        private readonly ContextMenuStrip contextMenu = new ContextMenuStrip();
         private Task<ScanResult> job;
         private CancellationTokenSource cancellation;
         private ScanProgress progress;
         private ScanResult result;
-        private readonly List<FileRecord> visible = new List<FileRecord>();
+        private ScanOptions lastOptions;
+        private AuditOptions audit;
+        private string auditClientRoot;
+        private bool includeOwner, includeDocument, populating, stale;
         private int sortColumn = 2;
-        private bool ascending = false, populating;
-        private string selectedType = null;
+        private bool ascending;
+        private readonly string[] columnNames = { "File name", "Folder path", "Date modified", "Last saved by", "Writer evidence", "File owner", "Type", "Size" };
 
-        public MainForm(string initialPath, ScanMode initialMode, DateTime initialFrom, DateTime initialTo, bool includeOwner)
-            : this(initialPath, initialMode, initialFrom, initialTo, includeOwner, true, null) { }
-
-        public MainForm(string initialPath, ScanMode initialMode, DateTime initialFrom, DateTime initialTo,
-            bool includeOwner, bool includeDocument, AuditOptions initialAudit)
+        public MainForm(string initialPath, DateTime initialFrom, DateTime initialTo,
+            bool readOwner, bool readDocument, AuditOptions initialAudit)
         {
-            audit = initialAudit;
+            includeOwner = readOwner; includeDocument = readDocument; audit = initialAudit;
             if (audit != null) auditClientRoot = ScanOptions.Normalize(initialPath);
-            Text = "Work Track  |  File review";
+            Text = "Work Track";
+            Name = "WorkTrackMainForm";
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(1340, 820);
-            MinimumSize = new Size(900, 580);
-            Font = new Font("Segoe UI", 9F);
-            BackColor = Color.FromArgb(245, 247, 250);
+            MinimumSize = new Size(890, 510);
+            Size = new Size(1450, 800);
+            Font = new Font("Segoe UI", 10F);
             AutoScaleMode = AutoScaleMode.Dpi;
+            BackColor = Color.FromArgb(245, 247, 250);
 
-            var body = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 7 };
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            var body = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14),
+                ColumnCount = 1, RowCount = 6 };
             body.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
             body.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
+            body.RowStyles.Add(new RowStyle(SizeType.Absolute, 27));
             Controls.Add(body);
 
             var pathBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1 };
-            pathBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 90));
+            pathBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108));
             pathBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            pathBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
-            pathBar.Controls.Add(LabelFor("Scan folder"), 0, 0);
-            root.Dock = DockStyle.Fill; root.Text = initialPath ?? ""; root.AccessibleName = "Network folder path";
+            pathBar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
+            pathBar.Controls.Add(LabelFor("Network folder"), 0, 0);
+            root.Name = "NetworkFolder"; root.AccessibleName = "Network folder";
+            root.Dock = DockStyle.Fill; root.Text = initialPath ?? "";
             pathBar.Controls.Add(root, 1, 0);
-            Setup(browse, "Browse...", 84);
-            pathBar.Controls.Add(browse, 2, 0);
+            Setup(browse, "Browse...", 94); pathBar.Controls.Add(browse, 2, 0);
             body.Controls.Add(pathBar, 0, 0);
 
-            var criteria = Bar();
-            mode.DropDownStyle = ComboBoxStyle.DropDownList;
-            mode.Items.AddRange(new object[] { "Date range", "Before date", "All files" });
-            mode.SelectedIndex = (int)initialMode; mode.Width = 117; mode.AccessibleName = "Date filter";
-            criteria.Controls.Add(mode);
-            fromLabel.Text = "From"; fromLabel.AutoSize = true; fromLabel.Margin = new Padding(10, 9, 3, 0);
-            toLabel.Text = "Through"; toLabel.AutoSize = true; toLabel.Margin = new Padding(10, 9, 3, 0);
-            SetupDate(from, initialFrom); SetupDate(to, initialTo);
-            from.AccessibleName = "Start or cutoff date"; to.AccessibleName = "Inclusive end date";
-            criteria.Controls.Add(fromLabel); criteria.Controls.Add(from);
-            criteria.Controls.Add(toLabel); criteria.Controls.Add(to);
-            owner.Text = "Read file owner"; owner.AutoSize = true; owner.Checked = includeOwner; owner.Margin = new Padding(12, 8, 8, 0);
-            criteria.Controls.Add(owner);
-            Setup(scan, "Scan", 80); scan.BackColor = Color.FromArgb(30, 93, 155); scan.ForeColor = Color.White; scan.FlatStyle = FlatStyle.Flat;
-            Setup(cancel, "Cancel", 80); cancel.Enabled = false;
-            criteria.Controls.Add(scan); criteria.Controls.Add(cancel);
-            body.Controls.Add(criteria, 0, 1);
+            var dates = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 1 };
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 53));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 138));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 35));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 138));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 102));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 111));
+            dates.Controls.Add(LabelFor("From"), 0, 0);
+            SetupDate(from, "FromDate", initialFrom); dates.Controls.Add(from, 1, 0);
+            dates.Controls.Add(LabelFor("To"), 2, 0);
+            SetupDate(to, "ToDate", initialTo); dates.Controls.Add(to, 3, 0);
+            Setup(scan, "Scan", 96); scan.Name = "ScanButton"; scan.FlatStyle = FlatStyle.Flat;
+            scan.BackColor = Color.FromArgb(27, 93, 159); scan.ForeColor = Color.White;
+            dates.Controls.Add(scan, 4, 0);
+            Setup(cancel, "Cancel", 87); dates.Controls.Add(cancel, 5, 0);
+            Setup(settings, "Settings...", 102); settings.Name = "SettingsButton"; dates.Controls.Add(settings, 7, 0);
+            body.Controls.Add(dates, 0, 1);
 
-            var evidence = Bar();
-            document.Text = "Office last-saved-by metadata"; document.AutoSize = true; document.Checked = includeDocument;
-            document.Margin = new Padding(3, 7, 8, 0); evidence.Controls.Add(document);
-            Setup(auditSettings, "Writer audit...", 117); evidence.Controls.Add(auditSettings);
-            auditStatus.AutoSize = true; auditStatus.Margin = new Padding(8, 7, 3, 0);
-            evidence.Controls.Add(auditStatus);
-            body.Controls.Add(evidence, 0, 2); UpdateAuditLabel();
+            var toolbar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1 };
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 68));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 64));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 117));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 120));
+            toolbar.Controls.Add(LabelFor("File type"), 0, 0);
+            fileType.Name = "FileTypeFilter"; fileType.DropDownStyle = ComboBoxStyle.DropDownList;
+            fileType.Dock = DockStyle.Fill; fileType.Items.Add(new TypeChoice(null, 0)); fileType.SelectedIndex = 0;
+            toolbar.Controls.Add(fileType, 1, 0);
+            search.Name = "SearchResults"; search.AccessibleName = "Search results by file, folder, writer, owner or file type";
+            toolbar.Controls.Add(LabelFor("Search"), 2, 0);
+            search.Dock = DockStyle.Fill; toolbar.Controls.Add(search, 3, 0);
+            Setup(export, "Export CSV...", 110); toolbar.Controls.Add(export, 4, 0);
+            Setup(issues, "View issues...", 108); toolbar.Controls.Add(issues, 5, 0);
+            body.Controls.Add(toolbar, 0, 2);
 
-            var review = Bar();
-            review.Controls.Add(LabelFor("Search results"));
-            search.Width = 215; search.AccessibleName = "Filter by name, path, type, owner, audited writer or document editor"; review.Controls.Add(search);
-            Setup(apply, "Filter", 65); review.Controls.Add(apply);
-            Setup(export, "Export CSV...", 103); review.Controls.Add(export);
-            Setup(issues, "Scan issues...", 103); review.Controls.Add(issues);
-            Setup(copy, "Copy path", 90); review.Controls.Add(copy);
-            Setup(locate, "Show folder", 95); review.Controls.Add(locate);
-            body.Controls.Add(review, 0, 3);
+            files.Name = "FileResults"; files.AccessibleName = "Files modified during the selected date range";
+            files.Dock = DockStyle.Fill; files.View = View.Details; files.FullRowSelect = true; files.HideSelection = false;
+            files.MultiSelect = false; files.VirtualMode = true; files.HeaderStyle = ColumnHeaderStyle.Clickable;
+            int[] widths = { 220, 300, 150, 165, 210, 155, 65, 90 };
+            for (int i = 0; i < columnNames.Length; i++)
+                files.Columns.Add(columnNames[i], widths[i], i == 7 ? HorizontalAlignment.Right : HorizontalAlignment.Left);
+            body.Controls.Add(files, 0, 3);
 
-            var split = new SplitContainer { Dock = DockStyle.Fill, Size = new Size(1300, 500), FixedPanel = FixedPanel.Panel1, SplitterDistance = 250, SplitterWidth = 6, Panel1MinSize = 170, Panel2MinSize = 350 };
-            body.Controls.Add(split, 0, 4);
-            SetupList(types, false);
-            types.Columns.Add("File type", 112); types.Columns.Add("Files", 60, HorizontalAlignment.Right); types.Columns.Add("Size", 76, HorizontalAlignment.Right);
-            split.Panel1.Controls.Add(types);
-            SetupList(files, true);
-            files.Columns.Add("File name", 245);
-            files.Columns.Add("Folder path", 350);
-            files.Columns.Add("Date modified", 150);
-            files.Columns.Add("Audited writer", 170);
-            files.Columns.Add("Document last saved by", 180);
-            files.Columns.Add("Audit status", 200);
-            files.Columns.Add("File owner", 165);
-            files.Columns.Add("Type", 76);
-            files.Columns.Add("Size", 95, HorizontalAlignment.Right);
-            files.Columns.Add("Audit write time", 150);
-            files.Columns.Add("Document metadata status", 210);
-            files.Columns.Add("Owner status", 120);
-            files.Columns.Add("Audit computer", 160);
-            files.Columns.Add("Audit record ID", 100);
-            split.Panel2.Controls.Add(files);
+            scope.Dock = DockStyle.Fill; scope.AutoEllipsis = true; scope.ForeColor = Color.FromArgb(57, 67, 82);
+            scope.Text = "Choose a folder and date range. Both calendar dates are included.";
+            body.Controls.Add(scope, 0, 4);
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 320)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            status.Dock = DockStyle.Fill; status.AutoEllipsis = true; status.Font = new Font(Font, FontStyle.Bold); status.Text = "Ready";
+            progressText.Dock = DockStyle.Fill; progressText.AutoEllipsis = true;
+            footer.Controls.Add(status, 0, 0); footer.Controls.Add(progressText, 1, 0);
+            body.Controls.Add(footer, 0, 5);
 
-            summary.Dock = DockStyle.Fill; summary.TextAlign = ContentAlignment.MiddleLeft; summary.Font = new Font(Font, FontStyle.Bold);
-            summary.Text = "Choose a folder and date filter to begin.";
-            body.Controls.Add(summary, 0, 5);
-            var statusBar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-            statusBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            statusBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            status.AutoSize = true; status.Text = "Ready"; status.ForeColor = Color.FromArgb(62, 76, 92);
-            folderStatus.Dock = DockStyle.Fill; folderStatus.AutoEllipsis = true; folderStatus.ForeColor = status.ForeColor;
-            statusBar.Controls.Add(status, 0, 0); statusBar.Controls.Add(folderStatus, 1, 0);
-            body.Controls.Add(statusBar, 0, 6);
-
-            browse.Click += delegate { ChooseFolder(); };
-            auditSettings.Click += delegate { ChooseAudit(); };
-            root.TextChanged += delegate { UpdateAuditLabel(); };
-            mode.SelectedIndexChanged += delegate { UpdateDates(); };
+            browse.Click += delegate { BrowseFolder(); };
             scan.Click += delegate { StartScan(); };
-            cancel.Click += delegate { if (cancellation != null) { cancellation.Cancel(); cancel.Enabled = false; status.Text = "Cancelling after current network call..."; } };
-            apply.Click += delegate { Filter(); };
-            search.KeyDown += delegate(object sender, KeyEventArgs e) { if (e.KeyCode == Keys.Enter) { Filter(); e.SuppressKeyPress = true; } };
+            cancel.Click += delegate { if (cancellation != null) { cancellation.Cancel(); cancel.Enabled = false; status.Text = "Cancelling..."; } };
+            settings.Click += delegate { ShowSettings(); };
             export.Click += delegate { ExportFiles(); };
             issues.Click += delegate { ShowIssues(); };
-            copy.Click += delegate { UseSelection(false); };
-            locate.Click += delegate { UseSelection(true); };
-            files.DoubleClick += delegate { UseSelection(true); };
+            root.TextChanged += delegate { MarkStale(); };
+            from.ValueChanged += delegate { MarkStale(); };
+            to.ValueChanged += delegate { MarkStale(); };
+            search.TextChanged += delegate { if (!populating) { filterTimer.Stop(); filterTimer.Start(); } };
+            fileType.SelectedIndexChanged += delegate { if (!populating) FilterResults(); };
             files.RetrieveVirtualItem += RetrieveFile;
             files.ColumnClick += delegate(object sender, ColumnClickEventArgs e)
             {
                 if (sortColumn == e.Column) ascending = !ascending;
-                else { sortColumn = e.Column; ascending = e.Column != 2 && e.Column != 8 && e.Column != 9; }
-                Filter();
+                else { sortColumn = e.Column; ascending = e.Column != 2 && e.Column != 7; }
+                FilterResults();
             };
-            files.SelectedIndexChanged += delegate { UpdateSelection(); };
-            types.SelectedIndexChanged += delegate
-            {
-                if (populating) return;
-                selectedType = types.SelectedItems.Count == 0 ? null : types.SelectedItems[0].Tag as string;
-                Filter();
-            };
-            timer.Interval = 250; timer.Tick += delegate { Poll(); };
+            files.DoubleClick += delegate { OpenFolder(); };
+            contextMenu.Items.Add("Open containing folder", null, delegate { OpenFolder(); });
+            contextMenu.Items.Add("Copy full path", null, delegate { CopyPath(); });
+            contextMenu.Items.Add("File details", null, delegate { ShowFileDetails(); });
+            contextMenu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e) { e.Cancel = SelectedFile() == null; };
+            files.ContextMenuStrip = contextMenu;
+
+            pollTimer.Interval = 200; pollTimer.Tick += delegate { Poll(); };
+            filterTimer.Interval = 250; filterTimer.Tick += delegate { filterTimer.Stop(); FilterResults(); };
             FormClosing += delegate(object sender, FormClosingEventArgs e)
             {
                 if (job != null && !job.IsCompleted)
                 {
-                    if (MessageBox.Show(this, "A scan is running. Cancel it and close?", "Work Track", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                        e.Cancel = true;
-                    else cancellation.Cancel();
+                    if (MessageBox.Show(this, "Cancel the current scan and close?", "Work Track", MessageBoxButtons.YesNo,
+                        MessageBoxIcon.Question) != DialogResult.Yes) { e.Cancel = true; return; }
+                    cancellation.Cancel();
                 }
-                if (!e.Cancel) timer.Stop();
+                pollTimer.Stop(); filterTimer.Stop();
             };
-            FormClosed += delegate { timer.Dispose(); };
-            UpdateDates(); SetBusy(false);
+            SetControls();
         }
 
-        public static void ShowApp(string path, ScanMode mode, DateTime from, DateTime to, bool owner, bool document, AuditOptions audit)
+        public static void ShowApp(string path, DateTime from, DateTime to, bool owner, bool document, AuditOptions audit)
         {
             Application.EnableVisualStyles();
-            using (var window = new MainForm(path, mode, from, to, owner, document, audit)) Application.Run(window);
+            using (var window = new MainForm(path, from, to, owner, document, audit)) Application.Run(window);
         }
 
-        private static FlowLayoutPanel Bar()
+        protected override void Dispose(bool disposing)
         {
-            return new FlowLayoutPanel { Dock = DockStyle.Fill, WrapContents = false, AutoScroll = true, FlowDirection = FlowDirection.LeftToRight };
+            if (disposing) { pollTimer.Dispose(); filterTimer.Dispose(); contextMenu.Dispose(); }
+            base.Dispose(disposing);
         }
+
         private static Label LabelFor(string text)
         {
-            return new Label { Text = text, AutoSize = true, Margin = new Padding(3, 7, 5, 0) };
+            return new Label { Text = text, AutoSize = true, Margin = new Padding(3, 7, 3, 0) };
         }
-        private static void Setup(Button button, string text, int width)
+        private static void Setup(Button b, string text, int width)
         {
-            button.Text = text; button.Width = width; button.Height = 28; button.UseVisualStyleBackColor = true;
+            b.Text = text; b.Width = width; b.Height = 29; b.UseVisualStyleBackColor = true;
         }
-        private static void SetupDate(DateTimePicker picker, DateTime value)
+        private static void SetupDate(DateTimePicker picker, string name, DateTime value)
         {
-            picker.Width = 120; picker.Format = DateTimePickerFormat.Custom; picker.CustomFormat = "yyyy-MM-dd"; picker.Value = value;
+            picker.Name = name; picker.AccessibleName = name == "FromDate" ? "From date" : "To date";
+            picker.Format = DateTimePickerFormat.Custom; picker.CustomFormat = "yyyy-MM-dd";
+            picker.ShowUpDown = false; picker.Dock = DockStyle.Fill; picker.Value = value.Date;
         }
-        private static void SetupList(ListView list, bool virtualMode)
-        {
-            list.Dock = DockStyle.Fill; list.View = View.Details; list.FullRowSelect = true;
-            list.HideSelection = false; list.MultiSelect = false; list.GridLines = false;
-            list.VirtualMode = virtualMode; list.HeaderStyle = ColumnHeaderStyle.Clickable;
-        }
-        private void UpdateDates()
+        private void SetControls()
         {
             bool busy = job != null;
-            fromLabel.Text = mode.SelectedIndex == 1 ? "Before" : "From";
-            from.Enabled = !busy && mode.SelectedIndex != 2;
-            to.Enabled = !busy && mode.SelectedIndex == 0;
-            toLabel.Enabled = to.Enabled;
-            fromLabel.Enabled = from.Enabled;
-        }
-        private void UpdateSelection()
-        {
-            copy.Enabled = locate.Enabled = job == null && files.SelectedIndices.Count == 1;
-        }
-        private void SetBusy(bool busy)
-        {
-            root.Enabled = browse.Enabled = mode.Enabled = owner.Enabled = scan.Enabled = document.Enabled = auditSettings.Enabled = !busy;
-            cancel.Enabled = busy; search.Enabled = apply.Enabled = !busy && result != null;
-            export.Enabled = !busy && result != null && !result.RootFailed;
+            root.Enabled = browse.Enabled = from.Enabled = to.Enabled = settings.Enabled = scan.Enabled = !busy;
+            cancel.Enabled = busy && cancellation != null && !cancellation.IsCancellationRequested;
+            search.Enabled = fileType.Enabled = files.Enabled = !busy && result != null && !result.RootFailed;
+            export.Enabled = !busy && result != null && !result.RootFailed && !stale;
             issues.Enabled = !busy && result != null && result.Progress.Issues > 0;
-            types.Enabled = files.Enabled = !busy;
-            UpdateDates(); UpdateSelection();
         }
-        private void ChooseFolder()
+        private void MarkStale()
         {
-            using (var dialog = new FolderBrowserDialog { Description = "Select a local or network folder", ShowNewFolderButton = false })
+            if (result == null || job != null) return;
+            stale = true;
+            status.Text = "Click Scan to refresh";
+            SetControls();
+        }
+        private void BrowseFolder()
+        {
+            using (var picker = new FolderBrowserDialog { Description = "Choose a folder to scan", ShowNewFolderButton = false })
             {
-                if (dialog.ShowDialog(this) == DialogResult.OK) root.Text = dialog.SelectedPath;
+                if (picker.ShowDialog(this) == DialogResult.OK) root.Text = picker.SelectedPath;
             }
         }
-        private bool AuditRootMatches()
+        private bool MappingMatches(string selectedRoot)
         {
-            try { return String.Equals(auditClientRoot, ScanOptions.Normalize(root.Text), StringComparison.OrdinalIgnoreCase); }
-            catch (ArgumentException) { return false; }
-        }
-        private void UpdateAuditLabel()
-        {
-            auditStatus.Text = audit == null ? "Audit not configured — actual writer unknown" :
-                !AuditRootMatches() ? "Scan folder changed — update audit mapping" :
-                audit.Server + " | " + audit.ServerRoot + (audit.EventLogPath.Length != 0 ? " (EVTX)" : " (Security log)");
-        }
-        private void ChooseAudit()
-        {
-            using (var dialog = new Form { Text = "Windows file-write audit", Size = new Size(680, 385),
-                StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false })
-            {
-                var entries = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 3, RowCount = 6 };
-                entries.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 150));
-                entries.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-                entries.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 85));
-                entries.RowStyles.Add(new RowStyle(SizeType.Absolute, 84));
-                entries.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-                entries.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-                entries.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-                entries.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-                entries.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-                dialog.Controls.Add(entries);
-                var explanation = new Label { Dock = DockStyle.Fill, Text = "Requires existing successful file-write auditing and permission to read the server Security event log, or an IT-provided EVTX export. Map the current scan folder to its exact server-local folder. A matching write is evidence, not proof of a completed save." };
-                entries.Controls.Add(explanation, 0, 0); entries.SetColumnSpan(explanation, 3);
-                var server = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.Server };
-                var serverFolder = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.ServerRoot };
-                var evtx = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.EventLogPath };
-                var tolerance = new NumericUpDown { Minimum = 1, Maximum = 900, Value = audit == null ? 120 : audit.ToleranceSeconds, Width = 100 };
-                entries.Controls.Add(LabelFor("File server name"), 0, 1); entries.Controls.Add(server, 1, 1); entries.SetColumnSpan(server, 2);
-                entries.Controls.Add(LabelFor("Server-local folder"), 0, 2); entries.Controls.Add(serverFolder, 1, 2); entries.SetColumnSpan(serverFolder, 2);
-                entries.Controls.Add(LabelFor("EVTX (optional)"), 0, 3); entries.Controls.Add(evtx, 1, 3);
-                var select = new Button(); Setup(select, "Browse...", 78); entries.Controls.Add(select, 2, 3);
-                select.Click += delegate
-                {
-                    using (var picker = new OpenFileDialog { Filter = "Windows event logs (*.evtx)|*.evtx", CheckFileExists = true })
-                        if (picker.ShowDialog(dialog) == DialogResult.OK) evtx.Text = picker.FileName;
-                };
-                entries.Controls.Add(LabelFor("Timestamp window (s)"), 0, 4); entries.Controls.Add(tolerance, 1, 4);
-                var buttons = Bar(); entries.Controls.Add(buttons, 0, 5); entries.SetColumnSpan(buttons, 3);
-                var save = new Button(); Setup(save, "Use this audit", 115); buttons.Controls.Add(save);
-                var disable = new Button(); Setup(disable, "Disable audit", 115); buttons.Controls.Add(disable);
-                var close = new Button { DialogResult = DialogResult.Cancel }; Setup(close, "Cancel", 80); buttons.Controls.Add(close);
-                dialog.CancelButton = close;
-                save.Click += delegate
-                {
-                    try
-                    {
-                        string client = ScanOptions.Normalize(root.Text);
-                        var chosen = new AuditOptions(server.Text, serverFolder.Text, evtx.Text, (int)tolerance.Value);
-                        if (MessageBox.Show(dialog, "Confirm that this exact client folder maps to the exact server-local folder:\n" +
-                            client + "\n" + chosen.ServerRoot, "Confirm audit mapping", MessageBoxButtons.YesNo,
-                            MessageBoxIcon.Question) != DialogResult.Yes) return;
-                        audit = chosen; auditClientRoot = client; UpdateAuditLabel();
-                        dialog.DialogResult = DialogResult.OK;
-                    }
-                    catch (Exception ex) { MessageBox.Show(dialog, ex.Message, "Audit settings", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-                };
-                disable.Click += delegate { audit = null; auditClientRoot = null; UpdateAuditLabel(); dialog.DialogResult = DialogResult.OK; };
-                dialog.ShowDialog(this);
-            }
+            return audit != null && String.Equals(auditClientRoot, selectedRoot, StringComparison.OrdinalIgnoreCase);
         }
         private void StartScan()
         {
+            if (job != null) return;
             ScanOptions options;
             try
             {
-                if (audit != null && !AuditRootMatches())
-                    throw new ArgumentException("Scan folder changed. Reconfigure or disable writer audit before scanning.");
-                options = new ScanOptions(root.Text, (ScanMode)mode.SelectedIndex, from.Value, to.Value, owner.Checked, document.Checked, audit);
+                var preliminary = new ScanOptions(root.Text, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, null);
+                AuditOptions applied = MappingMatches(preliminary.Root) ? audit : null;
+                if (audit != null && applied == null)
+                {
+                    if (MessageBox.Show(this, "The selected folder is different from the saved audit mapping. Scan without server audit?\nYou can update the mapping in Settings.",
+                        "Writer audit mapping", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                }
+                options = new ScanOptions(preliminary.Root, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, applied);
             }
             catch (Exception ex) { Error(ex.Message); return; }
-            result = null; selectedType = null; search.Clear();
-            populating = true; types.Items.Clear(); populating = false;
-            files.VirtualListSize = 0; visible.Clear();
-            cancellation = new CancellationTokenSource();
-            progress = new ScanProgress();
-            var token = cancellation.Token;
-            var currentProgress = progress;
-            job = Task.Factory.StartNew(delegate { return Scanner.Run(options, currentProgress, token); },
+
+            filterTimer.Stop(); result = null; stale = false; lastOptions = options;
+            populating = true;
+            try
+            {
+                files.VirtualListSize = 0; visible.Clear();
+                search.Clear(); fileType.Items.Clear(); fileType.Items.Add(new TypeChoice(null, 0)); fileType.SelectedIndex = 0;
+            }
+            finally { populating = false; }
+            progress = new ScanProgress(); cancellation = new CancellationTokenSource();
+            var token = cancellation.Token; var current = progress;
+            job = Task.Factory.StartNew(delegate { return Scanner.Run(options, current, token); },
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-            SetBusy(true); summary.Text = "Scanning..."; status.Text = "Enumerating files";
-            timer.Start();
+            scope.Text = Describe(options);
+            status.Text = "Scanning..."; progressText.Text = "";
+            SetControls(); pollTimer.Start();
+        }
+        private static string Describe(ScanOptions o)
+        {
+            return o.Root + "  |  " + o.From.ToString("yyyy-MM-dd") + " through " + o.To.ToString("yyyy-MM-dd") +
+                (o.Audit == null ? "  |  Server audit not configured for this scan" : "  |  Server audit: " + o.Audit.Server);
         }
         private void Poll()
         {
             if (job == null) return;
-            summary.Text = String.Format("{0:N0} files examined  |  {1:N0} matches  |  {2:N0} folders  |  {3:N0} issues  |  {4:N0} reparse entries skipped",
-                progress.Files, progress.Matches, progress.Directories, progress.Issues, progress.Skipped);
-            folderStatus.Text = progress.CurrentFolder;
+            if (!cancellation.IsCancellationRequested)
+                status.Text = String.Format("{0:N0} matches / {1:N0} files scanned", progress.Matches, progress.Files);
+            progressText.Text = progress.CurrentFolder;
             if (!job.IsCompleted) return;
-            timer.Stop();
+            pollTimer.Stop();
             try
             {
                 result = job.GetAwaiter().GetResult();
                 PopulateTypes();
-                Filter();
-                status.Text = result.RootFailed ? "Root inaccessible" : result.Cancelled ? "Cancelled — partial results" :
-                    result.Progress.Issues > 0 || result.Progress.Skipped > 0 ? "Complete with warnings" : "Complete";
-                int correlated = result.Files.FindAll(delegate(FileRecord f) { return f.AuditStatus == "Correlated server write"; }).Count;
-                folderStatus.Text = String.Format("{0:N0} correlated writers; {1:N0} issues; {2:N0} reparse entries skipped; {3:N0} owner failures",
-                    correlated, result.Progress.Issues, result.Progress.Skipped, result.Progress.OwnerFailures);
+                FilterResults();
+                progressText.Text = String.Format("{0:N0} folders  |  {1:N0} issues  |  {2:N0} reparse entries skipped",
+                    result.Progress.Directories, result.Progress.Issues, result.Progress.Skipped);
             }
-            catch (Exception ex) { status.Text = "Scan failed"; Error(ex.Message); }
-            finally { job = null; cancellation.Dispose(); cancellation = null; SetBusy(false); }
+            catch (Exception ex) { result = null; status.Text = "Scan failed"; Error(ex.Message); }
+            finally { job = null; cancellation.Dispose(); cancellation = null; SetControls(); }
         }
-        private sealed class TypeStat { public string Extension; public long Count; public decimal Bytes; }
+
+        private sealed class TypeChoice
+        {
+            internal readonly string Extension;
+            private readonly int count;
+            internal TypeChoice(string extension, int number) { Extension = extension; count = number; }
+            public override string ToString() { return (Extension == null ? "All file types" : Extension.Length == 0 ? "(no extension)" : Extension) + " (" + count.ToString("N0") + ")"; }
+        }
         private void PopulateTypes()
         {
-            var counts = new Dictionary<string, TypeStat>(StringComparer.OrdinalIgnoreCase);
+            var counts = new SortedDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             foreach (var f in result.Files)
             {
-                TypeStat s;
-                if (!counts.TryGetValue(f.Extension, out s)) { s = new TypeStat { Extension = f.Extension }; counts.Add(f.Extension, s); }
-                s.Count++; s.Bytes += f.Bytes;
+                int n; counts.TryGetValue(f.Extension, out n); counts[f.Extension] = n + 1;
             }
-            var ordered = new List<TypeStat>(counts.Values);
-            ordered.Sort(delegate(TypeStat a, TypeStat b) { int n = b.Count.CompareTo(a.Count); return n == 0 ? String.CompareOrdinal(a.Extension, b.Extension) : n; });
-            populating = true; types.BeginUpdate();
+            populating = true;
             try
             {
-                types.Items.Clear();
-                decimal total = 0; foreach (var s in ordered) total += s.Bytes;
-                var all = new ListViewItem(new[] { "All types", result.Files.Count.ToString("N0"), SizeText(total) });
-                types.Items.Add(all); all.Selected = true;
-                foreach (var s in ordered)
-                {
-                    var item = new ListViewItem(new[] { TypeName(s.Extension), s.Count.ToString("N0"), SizeText(s.Bytes) });
-                    item.Tag = s.Extension; types.Items.Add(item);
-                }
+                fileType.Items.Clear(); fileType.Items.Add(new TypeChoice(null, result.Files.Count));
+                foreach (var entry in counts) fileType.Items.Add(new TypeChoice(entry.Key, entry.Value));
+                fileType.SelectedIndex = 0;
             }
-            finally { types.EndUpdate(); populating = false; }
+            finally { populating = false; }
         }
-        private static string TypeName(string extension) { return extension.Length == 0 ? "(no extension)" : extension; }
-        private static string SizeText(decimal bytes)
+        private static bool Contains(string value, string term)
         {
-            string[] units = { "B", "KiB", "MiB", "GiB", "TiB", "PiB" };
-            int index = 0;
-            while (bytes >= 1024 && index < units.Length - 1) { bytes /= 1024; index++; }
-            return bytes.ToString(index == 0 ? "N0" : "N1") + " " + units[index];
+            return value != null && value.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0;
         }
-        private static bool Contains(string value, string term) { return value != null && value.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0; }
-        private void Filter()
+        private void FilterResults()
         {
             if (result == null) return;
             string term = search.Text.Trim();
+            var type = fileType.SelectedItem as TypeChoice;
             files.BeginUpdate();
             try
             {
-                files.SelectedIndices.Clear();
-                files.VirtualListSize = 0; visible.Clear();
+                files.SelectedIndices.Clear(); files.VirtualListSize = 0; visible.Clear();
                 foreach (var f in result.Files)
                 {
-                    if (selectedType != null && !String.Equals(f.Extension, selectedType, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (term.Length > 0 && !(Contains(f.Name, term) || Contains(f.Folder, term) || Contains(f.Owner, term) || Contains(f.AuditWriter, term) || Contains(f.DocumentLastSavedBy, term) || Contains(f.AuditStatus, term) || Contains(f.DocumentStatus, term) || Contains(TypeName(f.Extension), term))) continue;
+                    if (type != null && type.Extension != null && !String.Equals(type.Extension, f.Extension, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (term.Length != 0 && !(Contains(f.Name, term) || Contains(f.Folder, term) || Contains(f.SavedByCandidate, term) ||
+                        Contains(f.SavedByEvidence, term) || Contains(f.Owner, term) || Contains(f.Extension, term))) continue;
                     visible.Add(f);
                 }
                 visible.Sort(CompareFiles);
+                for (int i = 0; i < columnNames.Length; i++)
+                    files.Columns[i].Text = columnNames[i] + (i == sortColumn ? (ascending ? " ▲" : " ▼") : "");
                 files.VirtualListSize = visible.Count;
             }
             finally { files.EndUpdate(); }
-            summary.Text = String.Format("{0:N0} displayed  |  {1:N0} date matches  |  {2:N0} files examined", visible.Count, result.Files.Count, result.Progress.Files);
-            UpdateSelection();
+            string state = result.RootFailed ? "Folder inaccessible" : result.Cancelled ? "Cancelled; partial" :
+                result.Progress.Issues > 0 || result.Progress.Skipped > 0 ? "Warnings" : "Complete";
+            status.Text = stale ? "Click Scan to refresh" : String.Format("{0:N0} of {1:N0} files | {2}", visible.Count, result.Files.Count, state);
         }
         private int CompareFiles(FileRecord a, FileRecord b)
         {
+            var comparer = StringComparer.OrdinalIgnoreCase;
             int n;
             switch (sortColumn)
             {
-                case 0: n = StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name); break;
-                case 1: n = StringComparer.OrdinalIgnoreCase.Compare(a.Folder, b.Folder); break;
-                case 3: n = StringComparer.OrdinalIgnoreCase.Compare(a.AuditWriter, b.AuditWriter); break;
-                case 4: n = StringComparer.OrdinalIgnoreCase.Compare(a.DocumentLastSavedBy, b.DocumentLastSavedBy); break;
-                case 5: n = StringComparer.OrdinalIgnoreCase.Compare(a.AuditStatus, b.AuditStatus); break;
-                case 6: n = StringComparer.OrdinalIgnoreCase.Compare(a.Owner, b.Owner); break;
-                case 7: n = StringComparer.OrdinalIgnoreCase.Compare(a.Extension, b.Extension); break;
-                case 8: n = a.Bytes.CompareTo(b.Bytes); break;
-                case 9: n = Nullable.Compare(a.AuditWriteUtc, b.AuditWriteUtc); break;
-                case 10: n = StringComparer.OrdinalIgnoreCase.Compare(a.DocumentStatus, b.DocumentStatus); break;
-                case 11: n = StringComparer.OrdinalIgnoreCase.Compare(a.OwnerStatus, b.OwnerStatus); break;
-                case 12: n = StringComparer.OrdinalIgnoreCase.Compare(a.AuditComputer, b.AuditComputer); break;
-                case 13: n = StringComparer.OrdinalIgnoreCase.Compare(a.AuditRecordId, b.AuditRecordId); break;
+                case 0: n = comparer.Compare(a.Name, b.Name); break;
+                case 1: n = comparer.Compare(a.Folder, b.Folder); break;
+                case 3: n = comparer.Compare(a.SavedByCandidate, b.SavedByCandidate); break;
+                case 4: n = comparer.Compare(a.SavedByEvidence, b.SavedByEvidence); break;
+                case 5: n = comparer.Compare(a.Owner, b.Owner); break;
+                case 6: n = comparer.Compare(a.Extension, b.Extension); break;
+                case 7: n = a.Bytes.CompareTo(b.Bytes); break;
                 default: n = a.ModifiedUtc.CompareTo(b.ModifiedUtc); break;
             }
-            if (n == 0) return StringComparer.OrdinalIgnoreCase.Compare(a.FullPath, b.FullPath);
-            return ascending ? n : -n;
+            return n == 0 ? comparer.Compare(a.FullPath, b.FullPath) : ascending ? n : -n;
+        }
+        private static string SizeText(long bytes)
+        {
+            double value = bytes; string[] units = { "B", "KiB", "MiB", "GiB", "TiB", "PiB" };
+            int unit = 0;
+            while (value >= 1024 && unit < units.Length - 1) { value /= 1024; unit++; }
+            return value.ToString(unit == 0 ? "N0" : "N1") + " " + units[unit];
         }
         private void RetrieveFile(object sender, RetrieveVirtualItemEventArgs e)
         {
             if (e.ItemIndex < 0 || e.ItemIndex >= visible.Count) { e.Item = new ListViewItem(""); return; }
             FileRecord f = visible[e.ItemIndex];
             e.Item = new ListViewItem(new[] { f.Name, f.Folder, f.ModifiedLocal.ToString("yyyy-MM-dd HH:mm:ss"),
-                f.AuditWriter, f.DocumentLastSavedBy, f.AuditStatus, f.Owner, TypeName(f.Extension), SizeText(f.Bytes),
-                f.AuditWriteUtc.HasValue ? f.AuditWriteUtc.Value.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss") : "",
-                f.DocumentStatus, f.OwnerStatus, f.AuditComputer, f.AuditRecordId });
+                f.SavedByCandidate, f.SavedByEvidence, String.IsNullOrEmpty(f.Owner) ? "Unknown" : f.Owner,
+                f.Extension.Length == 0 ? "(none)" : f.Extension, SizeText(f.Bytes) });
         }
-        private void UseSelection(bool openFolder)
+        private FileRecord SelectedFile()
         {
-            if (job != null || files.SelectedIndices.Count != 1) return;
-            int index = files.SelectedIndices[0];
-            if (index < 0 || index >= visible.Count) return;
-            string path = visible[index].FullPath;
-            try
+            if (job != null || files.SelectedIndices.Count != 1) return null;
+            int index = files.SelectedIndices[0]; return index >= 0 && index < visible.Count ? visible[index] : null;
+        }
+        private void OpenFolder()
+        {
+            var f = SelectedFile(); if (f == null) return;
+            try { Process.Start("explorer.exe", "/select,\"" + f.FullPath + "\""); } catch (Exception ex) { Error(ex.Message); }
+        }
+        private void CopyPath()
+        {
+            var f = SelectedFile(); if (f == null) return;
+            try { Clipboard.SetText(f.FullPath); } catch (Exception ex) { Error(ex.Message); }
+        }
+        private void ShowFileDetails()
+        {
+            var f = SelectedFile(); if (f == null) return;
+            using (var detail = new Form { Text = "File details", Size = new Size(740, 560), StartPosition = FormStartPosition.CenterParent })
             {
-                if (openFolder) Process.Start("explorer.exe", "/select,\"" + path + "\"");
-                else Clipboard.SetText(path);
+                var text = new TextBox { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true, ScrollBars = ScrollBars.Both, WordWrap = true,
+                    Text = String.Join(Environment.NewLine, new[] {
+                        f.FullPath, "", "Modified (local): " + f.ModifiedLocal.ToString("yyyy-MM-dd HH:mm:ss"),
+                        "Modified (UTC): " + f.ModifiedUtc.ToString("o"), "Size: " + f.Bytes.ToString("N0") + " bytes",
+                        "File owner: " + f.Owner + " (" + f.OwnerStatus + ")", "", "Last saved by candidate: " + f.SavedByCandidate,
+                        "Writer evidence: " + f.SavedByEvidence, "", "Audit status: " + f.AuditStatus,
+                        "Audited account: " + f.AuditWriter, "Server: " + f.AuditComputer, "Event record: " + f.AuditRecordId,
+                        "Account SID: " + f.AuditSid, "Audited object path: " + f.AuditObjectPath,
+                        "Audit UTC time: " + (f.AuditWriteUtc.HasValue ? f.AuditWriteUtc.Value.ToString("o") : ""),
+                        "Audit source: " + f.AuditSource, "", "Embedded last editor: " + f.DocumentLastSavedBy,
+                        "Embedded metadata: " + f.DocumentStatus, "Embedded modified UTC: " + (f.DocumentModifiedUtc.HasValue ? f.DocumentModifiedUtc.Value.ToString("o") : ""),
+                        "", "A correlated server write is not proof of a completed save. Office metadata is unverified. Ownership never identifies who last saved a file." }) };
+                detail.Controls.Add(text); detail.ShowDialog(this);
             }
-            catch (Exception ex) { Error(ex.Message); }
         }
         private void ExportFiles()
         {
-            using (var dialog = new SaveFileDialog { Filter = "CSV report (*.csv)|*.csv", FileName = "WorkTrack-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".csv", OverwritePrompt = true })
+            if (result == null || stale || job != null) return;
+            using (var dialog = new SaveFileDialog { Filter = "CSV report (*.csv)|*.csv", FileName = "WorkTrack-" + lastOptions.From.ToString("yyyyMMdd") +
+                "-" + lastOptions.To.ToString("yyyyMMdd") + "-" + DateTime.Now.ToString("HHmmss") + ".csv", OverwritePrompt = true })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
-                try { Reports.WriteFiles(dialog.FileName, visible); status.Text = "Exported " + visible.Count.ToString("N0") + " displayed files"; }
-                catch (Exception ex) { Error(ex.Message + "\nChoose a new filename; reports never overwrite existing files."); }
+                try { Reports.WriteFiles(dialog.FileName, visible); status.Text = "Exported " + visible.Count.ToString("N0") + " files"; }
+                catch (Exception ex) { Error(ex.Message + "\nChoose a new report filename; existing files are never overwritten."); }
             }
         }
         private void ShowIssues()
         {
             if (result == null) return;
-            using (var dialog = new Form { Text = "Scan issues", Size = new Size(1000, 530), StartPosition = FormStartPosition.CenterParent })
+            using (var dialog = new Form { Text = "Scan issues", Size = new Size(1000, 540), StartPosition = FormStartPosition.CenterParent })
             {
-                var list = new ListView(); SetupList(list, false);
-                list.Columns.Add("Operation", 130); list.Columns.Add("Path", 450); list.Columns.Add("Code", 55); list.Columns.Add("Message", 300);
+                var list = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true };
+                list.Columns.Add("Operation", 135); list.Columns.Add("Path", 400); list.Columns.Add("Code", 60); list.Columns.Add("Message", 360);
                 list.BeginUpdate();
-                foreach (var i in result.Issues) list.Items.Add(new ListViewItem(new[] { i.Operation, i.Path, i.Code.ToString(), i.Message }));
+                foreach (var issue in result.Issues) list.Items.Add(new ListViewItem(new[] { issue.Operation, issue.Path, issue.Code.ToString(), issue.Message }));
                 list.EndUpdate(); dialog.Controls.Add(list);
-                var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 40 };
+                var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 42 };
                 var save = new Button(); Setup(save, "Export issues...", 120); bar.Controls.Add(save);
-                bar.Controls.Add(LabelFor(String.Format("Showing {0:N0} of {1:N0} issues.", result.Issues.Count, result.Progress.Issues)));
-                dialog.Controls.Add(bar);
+                bar.Controls.Add(LabelFor(String.Format("{0:N0} of {1:N0} issues recorded", result.Issues.Count, result.Progress.Issues))); dialog.Controls.Add(bar);
                 save.Click += delegate
                 {
                     using (var picker = new SaveFileDialog { Filter = "CSV report (*.csv)|*.csv", FileName = "WorkTrack-issues-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".csv" })
                         if (picker.ShowDialog(dialog) == DialogResult.OK)
                             try { Reports.WriteIssues(picker.FileName, result.Issues); } catch (Exception ex) { Error(ex.Message); }
+                };
+                dialog.ShowDialog(this);
+            }
+        }
+        private void ShowSettings()
+        {
+            using (var dialog = new Form { Text = "Work Track settings", Size = new Size(700, 475),
+                StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false })
+            {
+                var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 3, RowCount = 9 };
+                grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155)); grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
+                foreach (int height in new[] { 32, 32, 42, 35, 35, 35, 35, 75 })
+                    grid.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+                grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); dialog.Controls.Add(grid);
+                var owner = new CheckBox { Text = "Read Windows file owner", AutoSize = true, Checked = includeOwner };
+                var document = new CheckBox { Text = "Read supported Office last-saved-by metadata", AutoSize = true, Checked = includeDocument };
+                var enableAudit = new CheckBox { Text = "Use authorized Windows Server file-write audit records", AutoSize = true, Checked = audit != null };
+                grid.Controls.Add(owner, 0, 0); grid.SetColumnSpan(owner, 3);
+                grid.Controls.Add(document, 0, 1); grid.SetColumnSpan(document, 3);
+                grid.Controls.Add(enableAudit, 0, 2); grid.SetColumnSpan(enableAudit, 3);
+                var server = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.Server };
+                var serverFolder = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.ServerRoot };
+                var evtx = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.EventLogPath };
+                var tolerance = new NumericUpDown { Minimum = 1, Maximum = 900, Value = audit == null ? 120 : audit.ToleranceSeconds, Width = 100 };
+                grid.Controls.Add(LabelFor("File server name"), 0, 3); grid.Controls.Add(server, 1, 3); grid.SetColumnSpan(server, 2);
+                grid.Controls.Add(LabelFor("Server-local folder"), 0, 4); grid.Controls.Add(serverFolder, 1, 4); grid.SetColumnSpan(serverFolder, 2);
+                grid.Controls.Add(LabelFor("EVTX (optional)"), 0, 5); grid.Controls.Add(evtx, 1, 5);
+                var select = new Button(); Setup(select, "Browse...", 85); grid.Controls.Add(select, 2, 5);
+                grid.Controls.Add(LabelFor("Window (seconds)"), 0, 6); grid.Controls.Add(tolerance, 1, 6);
+                var note = new Label { Dock = DockStyle.Fill, Text = "Requires already-configured file-write auditing and authorized log access (or an IT-provided EVTX). The server-local folder must map to the exact selected network folder. Office metadata is unverified; file ownership is not last-editor identity." };
+                grid.Controls.Add(note, 0, 7); grid.SetColumnSpan(note, 3);
+                Action toggle = delegate { server.Enabled = serverFolder.Enabled = evtx.Enabled = tolerance.Enabled = select.Enabled = enableAudit.Checked; };
+                enableAudit.CheckedChanged += delegate { toggle(); }; toggle();
+                select.Click += delegate
+                {
+                    using (var picker = new OpenFileDialog { Filter = "Windows event logs (*.evtx)|*.evtx", CheckFileExists = true })
+                        if (picker.ShowDialog(dialog) == DialogResult.OK) evtx.Text = picker.FileName;
+                };
+                var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
+                grid.Controls.Add(buttons, 0, 8); grid.SetColumnSpan(buttons, 3);
+                var dismiss = new Button { DialogResult = DialogResult.Cancel }; Setup(dismiss, "Cancel", 90); buttons.Controls.Add(dismiss);
+                var save = new Button(); Setup(save, "Save", 90); buttons.Controls.Add(save); dialog.CancelButton = dismiss;
+                save.Click += delegate
+                {
+                    try
+                    {
+                        AuditOptions chosen = null; string client = null;
+                        if (enableAudit.Checked)
+                        {
+                            if (String.IsNullOrWhiteSpace(root.Text)) throw new ArgumentException("Choose the network folder on the main screen first.");
+                            client = ScanOptions.Normalize(root.Text);
+                            chosen = new AuditOptions(server.Text, serverFolder.Text, evtx.Text, (int)tolerance.Value);
+                            if (MessageBox.Show(dialog, "Confirm exact folder mapping:\n" + client + "\n" + chosen.Server + ": " + chosen.ServerRoot,
+                                "Confirm audit mapping", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                        }
+                        audit = chosen; auditClientRoot = client; includeOwner = owner.Checked; includeDocument = document.Checked;
+                        MarkStale(); dialog.DialogResult = DialogResult.OK;
+                    }
+                    catch (Exception ex) { MessageBox.Show(dialog, ex.Message, "Settings", MessageBoxButtons.OK, MessageBoxIcon.Error); }
                 };
                 dialog.ShowDialog(this);
             }

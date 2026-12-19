@@ -57,7 +57,10 @@ if (-not $PSBoundParameters.ContainsKey('CsvPath')) {
     if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
         throw 'Launch with powershell.exe -STA -File Work-Track.ps1 for the graphical interface.'
     }
-    [WorkTrack.MainForm]::ShowApp($Path, $scanMode, $From, $To, $includeOwner, $includeDocument, $audit)
+    if ($scanMode -ne [WorkTrack.ScanMode]::Range) {
+        throw 'The desktop app uses From and To calendar dates only. Supply -CsvPath for legacy command-line modes.'
+    }
+    [WorkTrack.MainForm]::ShowApp($Path, $From, $To, $includeOwner, $includeDocument, $audit)
     return
 }
 

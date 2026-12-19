@@ -112,6 +112,28 @@ namespace WorkTrack
         public long Bytes { get; internal set; }
         public string FullPath { get { return Scanner.Join(Folder, Name); } }
         public DateTime ModifiedLocal { get { return ModifiedUtc.ToLocalTime(); } }
+
+        // A single convenient review field, always accompanied by its evidence.
+        // Conflicting server evidence is never resolved using application metadata.
+        public string SavedByCandidate
+        {
+            get
+            {
+                if (AuditStatus == "Correlated server write" && !String.IsNullOrWhiteSpace(AuditWriter)) return AuditWriter;
+                if (AuditStatus == "Conflicting audited accounts") return "Unknown";
+                return String.IsNullOrWhiteSpace(DocumentLastSavedBy) ? "Unknown" : DocumentLastSavedBy;
+            }
+        }
+        public string SavedByEvidence
+        {
+            get
+            {
+                if (AuditStatus == "Correlated server write" && !String.IsNullOrWhiteSpace(AuditWriter)) return "Server write (correlated)";
+                if (AuditStatus == "Conflicting audited accounts") return "Audit conflict";
+                if (!String.IsNullOrWhiteSpace(DocumentLastSavedBy)) return "Office metadata (unverified)";
+                return String.IsNullOrWhiteSpace(AuditStatus) ? "Unknown" : AuditStatus;
+            }
+        }
     }
 
     public sealed class ScanIssue
@@ -357,12 +379,12 @@ namespace WorkTrack
         {
             using (var writer = Writer(path))
             {
-                writer.WriteLine("Folder Path,File Name,Extension,Owner,Owner Status,Date Modified (Local),Date Modified (UTC),Size (Bytes),Full Path,Audited Writer,Audit Status,Audit Write UTC,Audit Computer,Audit Record ID,Audit Account SID,Audit Object Path,Audit Source,Audit Window Seconds,Document Last Saved By,Document Modified UTC,Document Metadata Status");
+                writer.WriteLine("Folder Path,File Name,Extension,Owner,Owner Status,Date Modified (Local),Date Modified (UTC),Size (Bytes),Full Path,Last Saved By (Candidate),Writer Evidence,Audited Writer,Audit Status,Audit Write UTC,Audit Computer,Audit Record ID,Audit Account SID,Audit Object Path,Audit Source,Audit Window Seconds,Document Last Saved By,Document Modified UTC,Document Metadata Status");
                 foreach (var f in files)
                     writer.WriteLine(String.Join(",", new[] { Q(f.Folder), Q(f.Name), Q(f.Extension), Q(f.Owner),
                         Q(f.OwnerStatus), Q(f.ModifiedLocal.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)),
                         Q(f.ModifiedUtc.ToString("o", CultureInfo.InvariantCulture)), f.Bytes.ToString(CultureInfo.InvariantCulture), Q(f.FullPath),
-                        Q(f.AuditWriter), Q(f.AuditStatus), Q(f.AuditWriteUtc.HasValue ? f.AuditWriteUtc.Value.ToString("o", CultureInfo.InvariantCulture) : ""),
+                        Q(f.SavedByCandidate), Q(f.SavedByEvidence), Q(f.AuditWriter), Q(f.AuditStatus), Q(f.AuditWriteUtc.HasValue ? f.AuditWriteUtc.Value.ToString("o", CultureInfo.InvariantCulture) : ""),
                         Q(f.AuditComputer), Q(f.AuditRecordId), Q(f.AuditSid), Q(f.AuditObjectPath), Q(f.AuditSource),
                         f.AuditWindowSeconds.HasValue ? f.AuditWindowSeconds.Value.ToString(CultureInfo.InvariantCulture) : "", Q(f.DocumentLastSavedBy),
                         Q(f.DocumentModifiedUtc.HasValue ? f.DocumentModifiedUtc.Value.ToString("o", CultureInfo.InvariantCulture) : ""), Q(f.DocumentStatus) }));

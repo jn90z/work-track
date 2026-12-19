@@ -77,8 +77,19 @@ try {
     Assert-True ($loop.Files.Count -eq 6 -and $loop.Progress.Skipped -eq 1) 'Junction skipped without recursion'
 
     # Compile and construct the GUI without opening an interactive window.
-    $form = [WorkTrack.MainForm]::new($root, [WorkTrack.ScanMode]::Range, $day, $day, $true)
-    try { Assert-True ($form.Text -like 'Work Track*') 'GUI construction' } finally { $form.Dispose() }
+    $form = [WorkTrack.MainForm]::new($root, $day, $day, $true, $true, $null)
+    try {
+        Assert-True ($form.Text -eq 'Work Track') 'GUI construction'
+        $fromCalendar = $form.Controls.Find('FromDate', $true)[0]
+        $toCalendar = $form.Controls.Find('ToDate', $true)[0]
+        Assert-True ($fromCalendar -is [Windows.Forms.DateTimePicker] -and $toCalendar -is [Windows.Forms.DateTimePicker]) 'From and To calendar controls'
+        Assert-True (-not $fromCalendar.ShowUpDown -and -not $toCalendar.ShowUpDown) 'Date controls use calendar dropdown'
+        Assert-True ($fromCalendar.Value.Date -eq $day.Date -and $toCalendar.Value.Date -eq $day.Date) 'Calendar initial dates'
+        $view = $form.Controls.Find('FileResults', $true)[0]
+        Assert-True ($view.VirtualMode) 'Virtual results list'
+        Assert-True ($view.Columns.Count -eq 8 -and $view.Columns[3].Text -eq 'Last saved by' -and $view.Columns[4].Text -eq 'Writer evidence') 'Concise file metadata columns and evidence adjacent to candidate'
+        Assert-True ($form.Controls.Find('FileTypeFilter', $true).Count -eq 1) 'File type filter'
+    } finally { $form.Dispose() }
     Write-Host 'All scanner tests passed.'
 }
 finally {
