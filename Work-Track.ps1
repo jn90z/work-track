@@ -4,8 +4,8 @@
     Find files by last-modified date on a local or network drive.
 .DESCRIPTION
     With no CsvPath, opens the Windows Forms review app. With CsvPath,
-    scans headlessly and writes a new CSV report. No files are opened or changed
-    by the scanner; owner data is security ownership, not last-editor identity.
+    scans headlessly and writes a new CSV report. Optional document metadata and
+    existing server Security audit logs are read-only. Owner data is separate.
 .EXAMPLE
     .\Work-Track.ps1 -Path 'X:\Engineering'
 .EXAMPLE
@@ -21,6 +21,12 @@ param(
     [datetime]$From = (Get-Date).Date.AddDays(-29),
     [datetime]$To = (Get-Date).Date,
     [switch]$NoOwner,
+    [switch]$NoDocumentMetadata,
+    [string]$AuditServer,
+    [string]$AuditServerRoot,
+    [string]$AuditEvtx,
+    [ValidateRange(1, 900)]
+    [int]$AuditToleranceSeconds = 120,
     [string]$CsvPath
 )
 
@@ -31,23 +37,32 @@ if ($PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'Run this release in Windows PowerShell 5.1 (powershell.exe), not pwsh.'
 }
 if (-not ('WorkTrack.Scanner' -as [type])) {
-    Add-Type -Path @((Join-Path $PSScriptRoot 'src\Scanner.cs'), (Join-Path $PSScriptRoot 'src\MainForm.cs')) `
-        -ReferencedAssemblies @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll')
+    Add-Type -Path @((Join-Path $PSScriptRoot 'src\Scanner.cs'), (Join-Path $PSScriptRoot 'src\MainForm.cs'), (Join-Path $PSScriptRoot 'src\WriterEvidence.cs')) `
+        -ReferencedAssemblies @('System.dll', 'System.Core.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll', 'System.Xml.dll', 'System.IO.Compression.dll')
 }
 
 $scanMode = [WorkTrack.ScanMode]$Mode
 $includeOwner = -not $NoOwner.IsPresent
+$includeDocument = -not $NoDocumentMetadata.IsPresent
+$audit = $null
+if ($PSBoundParameters.ContainsKey('AuditServer') -or $PSBoundParameters.ContainsKey('AuditServerRoot') -or $PSBoundParameters.ContainsKey('AuditEvtx')) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'Audit options require the matching -Path.' }
+    if (-not [string]::IsNullOrWhiteSpace($AuditEvtx)) {
+        $AuditEvtx = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditEvtx)
+    }
+    $audit = [WorkTrack.AuditOptions]::new($AuditServer, $AuditServerRoot, $AuditEvtx, $AuditToleranceSeconds)
+}
 
 if (-not $PSBoundParameters.ContainsKey('CsvPath')) {
     if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne [Threading.ApartmentState]::STA) {
         throw 'Launch with powershell.exe -STA -File Work-Track.ps1 for the graphical interface.'
     }
-    [WorkTrack.MainForm]::ShowApp($Path, $scanMode, $From, $To, $includeOwner)
+    [WorkTrack.MainForm]::ShowApp($Path, $scanMode, $From, $To, $includeOwner, $includeDocument, $audit)
     return
 }
 
 if ([string]::IsNullOrWhiteSpace($CsvPath)) { throw 'Specify a CSV output path.' }
-$options = [WorkTrack.ScanOptions]::new($Path, $scanMode, $From, $To, $includeOwner)
+$options = [WorkTrack.ScanOptions]::new($Path, $scanMode, $From, $To, $includeOwner, $includeDocument, $audit)
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
 if ([IO.Path]::GetExtension($outputPath) -ne '.csv') { throw 'Choose an output file with a .csv extension.' }
 $issuePath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($outputPath), ([IO.Path]::GetFileNameWithoutExtension($outputPath) + '-issues.csv'))
@@ -67,6 +82,9 @@ if ($result.RootFailed) { throw 'Could not enumerate the selected root; no file 
 [WorkTrack.Reports]::WriteFiles($outputPath, $result.Files)
 Write-Host ("Exported {0:N0} matches from {1:N0} files / {2:N0} folders to {3}" -f $progress.Matches, $progress.Files, $progress.Directories, $outputPath)
 Write-Host ("Issues: {0:N0}; skipped reparse entries: {1:N0}; owner failures: {2:N0}" -f $progress.Issues, $progress.Skipped, $progress.OwnerFailures)
+$correlated = @($result.Files | Where-Object AuditStatus -eq 'Correlated server write').Count
+Write-Host ("Audited writers correlated: {0:N0} of {1:N0} matches" -f $correlated, $result.Files.Count)
+if ($null -eq $audit) { Write-Warning 'Actual writers remain unknown without server audit evidence. Embedded document metadata is unverified.' }
 if ($progress.Issues -gt 0 -or $progress.Skipped -gt 0) {
     Write-Warning 'The scan completed with warnings. Review issue details and skipped-entry count.'
     exit 2

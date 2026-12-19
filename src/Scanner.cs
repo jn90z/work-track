@@ -19,9 +19,15 @@ namespace WorkTrack
         public DateTime From { get; private set; }
         public DateTime To { get; private set; }
         public bool IncludeOwner { get; private set; }
+        public bool IncludeDocumentMetadata { get; private set; }
+        public AuditOptions Audit { get; private set; }
         private readonly DateTime startUtc, endUtc;
 
         public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner)
+            : this(root, mode, from, to, includeOwner, true, null) { }
+
+        public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner,
+            bool includeDocumentMetadata, AuditOptions audit)
         {
             if (String.IsNullOrWhiteSpace(root)) throw new ArgumentException("Choose a folder first.");
             if (!Enum.IsDefined(typeof(ScanMode), mode)) throw new ArgumentOutOfRangeException("mode");
@@ -30,12 +36,13 @@ namespace WorkTrack
             From = DateTime.SpecifyKind(from.Date, DateTimeKind.Local);
             To = DateTime.SpecifyKind(to.Date, DateTimeKind.Local);
             IncludeOwner = includeOwner;
+            IncludeDocumentMetadata = includeDocumentMetadata; Audit = audit;
             if (mode == ScanMode.Range && To < From) throw new ArgumentException("End date must be on or after start date.");
             startUtc = mode == ScanMode.All ? DateTime.MinValue : From.ToUniversalTime();
             endUtc = mode == ScanMode.Range ? To.AddDays(1).ToUniversalTime() : DateTime.MaxValue;
         }
 
-        private static string Normalize(string root)
+        internal static string Normalize(string root)
         {
             string path = root.Trim().Replace('/', '\\');
             if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) path = @"\\" + path.Substring(8);
@@ -89,6 +96,18 @@ namespace WorkTrack
         public string Extension { get; internal set; }
         public string Owner { get; internal set; }
         public string OwnerStatus { get; internal set; }
+        public string DocumentLastSavedBy { get; internal set; }
+        public DateTime? DocumentModifiedUtc { get; internal set; }
+        public string DocumentStatus { get; internal set; }
+        public string AuditWriter { get; internal set; }
+        public DateTime? AuditWriteUtc { get; internal set; }
+        public string AuditRecordId { get; internal set; }
+        public string AuditComputer { get; internal set; }
+        public string AuditStatus { get; internal set; }
+        public string AuditSid { get; internal set; }
+        public string AuditObjectPath { get; internal set; }
+        public string AuditSource { get; internal set; }
+        public int? AuditWindowSeconds { get; internal set; }
         public DateTime ModifiedUtc { get; internal set; }
         public long Bytes { get; internal set; }
         public string FullPath { get { return Scanner.Join(Folder, Name); } }
@@ -168,12 +187,12 @@ namespace WorkTrack
             return folder.EndsWith("\\", StringComparison.Ordinal) ? folder + name : folder + "\\" + name;
         }
 
-        private static string Native(string path)
+        internal static string Native(string path)
         {
             return path.StartsWith(@"\\") ? @"\\?\UNC\" + path.Substring(2) : @"\\?\" + path;
         }
 
-        private static void Issue(ScanResult result, string path, string operation, int code, string message)
+        internal static void Issue(ScanResult result, string path, string operation, int code, string message)
         {
             Interlocked.Increment(ref result.Progress.issues);
             if (result.Issues.Count < IssueLimit)
@@ -293,9 +312,15 @@ namespace WorkTrack
                             Folder = folder, Name = data.Name,
                             Extension = String.IsNullOrEmpty(extension) ? "" : extension.ToLowerInvariant(),
                             ModifiedUtc = utc, Bytes = ((long)data.SizeHigh << 32) | data.SizeLow,
-                            Owner = "", OwnerStatus = options.IncludeOwner ? "Unavailable" : "Not requested"
+                            Owner = "", OwnerStatus = options.IncludeOwner ? "Unavailable" : "Not requested",
+                            DocumentLastSavedBy = "", DocumentStatus = "Not requested",
+                            AuditWriter = "", AuditRecordId = "", AuditComputer = "", AuditSid = "", AuditObjectPath = "",
+                            AuditSource = options.Audit == null ? "" : (options.Audit.EventLogPath.Length == 0 ? "Live Security log" : "EVTX export"),
+                            AuditWindowSeconds = options.Audit == null ? (int?)null : options.Audit.ToleranceSeconds,
+                            AuditStatus = options.Audit == null ? "Audit not configured" : "Audit pending"
                         };
                         if (options.IncludeOwner) Owner(file, result, owners);
+                        if (options.IncludeDocumentMetadata && !token.IsCancellationRequested) DocumentEvidence.Read(file, result);
                         result.Files.Add(file);
                         Interlocked.Increment(ref result.Progress.matches);
                     }
@@ -306,6 +331,7 @@ namespace WorkTrack
                         Issue(result, folder, "Continue enumeration", nextError, null);
                 }
             }
+            if (!result.RootFailed) AuditEvidence.Read(result, options, token);
             result.Cancelled = token.IsCancellationRequested;
             return result;
         }
@@ -331,11 +357,15 @@ namespace WorkTrack
         {
             using (var writer = Writer(path))
             {
-                writer.WriteLine("Folder Path,File Name,Extension,Owner,Owner Status,Date Modified (Local),Date Modified (UTC),Size (Bytes),Full Path");
+                writer.WriteLine("Folder Path,File Name,Extension,Owner,Owner Status,Date Modified (Local),Date Modified (UTC),Size (Bytes),Full Path,Audited Writer,Audit Status,Audit Write UTC,Audit Computer,Audit Record ID,Audit Account SID,Audit Object Path,Audit Source,Audit Window Seconds,Document Last Saved By,Document Modified UTC,Document Metadata Status");
                 foreach (var f in files)
                     writer.WriteLine(String.Join(",", new[] { Q(f.Folder), Q(f.Name), Q(f.Extension), Q(f.Owner),
                         Q(f.OwnerStatus), Q(f.ModifiedLocal.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)),
-                        Q(f.ModifiedUtc.ToString("o", CultureInfo.InvariantCulture)), f.Bytes.ToString(CultureInfo.InvariantCulture), Q(f.FullPath) }));
+                        Q(f.ModifiedUtc.ToString("o", CultureInfo.InvariantCulture)), f.Bytes.ToString(CultureInfo.InvariantCulture), Q(f.FullPath),
+                        Q(f.AuditWriter), Q(f.AuditStatus), Q(f.AuditWriteUtc.HasValue ? f.AuditWriteUtc.Value.ToString("o", CultureInfo.InvariantCulture) : ""),
+                        Q(f.AuditComputer), Q(f.AuditRecordId), Q(f.AuditSid), Q(f.AuditObjectPath), Q(f.AuditSource),
+                        f.AuditWindowSeconds.HasValue ? f.AuditWindowSeconds.Value.ToString(CultureInfo.InvariantCulture) : "", Q(f.DocumentLastSavedBy),
+                        Q(f.DocumentModifiedUtc.HasValue ? f.DocumentModifiedUtc.Value.ToString("o", CultureInfo.InvariantCulture) : ""), Q(f.DocumentStatus) }));
             }
         }
         public static void WriteIssues(string path, IEnumerable<ScanIssue> issues)

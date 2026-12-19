@@ -14,3 +14,6 @@ jobs:
       - name: Test native scanning, dates, ownership, CSV and GUI construction
         shell: powershell
         run: .\tests\Scanner.Tests.ps1
+      - name: Test Office last-saved-by and Windows audit correlation
+        shell: powershell
+        run: .\tests\WriterEvidence.Tests.ps1
