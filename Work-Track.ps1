@@ -22,6 +22,8 @@ param(
     [datetime]$To = (Get-Date).Date,
     [switch]$NoOwner,
     [switch]$NoDocumentMetadata,
+    [ValidateRange(1, 8)]
+    [int]$MetadataWorkers = 4,
     [string]$AuditServer,
     [string]$AuditServerRoot,
     [string]$AuditEvtx,
@@ -60,12 +62,12 @@ if (-not $PSBoundParameters.ContainsKey('CsvPath')) {
     if ($scanMode -ne [WorkTrack.ScanMode]::Range) {
         throw 'The desktop app uses From and To calendar dates only. Supply -CsvPath for legacy command-line modes.'
     }
-    [WorkTrack.MainForm]::ShowApp($Path, $From, $To, $includeOwner, $includeDocument, $audit)
+    [WorkTrack.MainForm]::ShowApp($Path, $From, $To, $includeOwner, $includeDocument, $audit, $MetadataWorkers)
     return
 }
 
 if ([string]::IsNullOrWhiteSpace($CsvPath)) { throw 'Specify a CSV output path.' }
-$options = [WorkTrack.ScanOptions]::new($Path, $scanMode, $From, $To, $includeOwner, $includeDocument, $audit)
+$options = [WorkTrack.ScanOptions]::new($Path, $scanMode, $From, $To, $includeOwner, $includeDocument, $audit, $MetadataWorkers)
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CsvPath)
 if ([IO.Path]::GetExtension($outputPath) -ne '.csv') { throw 'Choose an output file with a .csv extension.' }
 $issuePath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($outputPath), ([IO.Path]::GetFileNameWithoutExtension($outputPath) + '-issues.csv'))
@@ -84,6 +86,7 @@ if ($result.Issues.Count -gt 0) {
 if ($result.RootFailed) { throw 'Could not enumerate the selected root; no file report was written.' }
 [WorkTrack.Reports]::WriteFiles($outputPath, $result.Files)
 Write-Host ("Exported {0:N0} matches from {1:N0} files / {2:N0} folders to {3}" -f $progress.Matches, $progress.Files, $progress.Directories, $outputPath)
+Write-Host ("Elapsed: {0:N2}s; enumeration: {1:N2}s ({2:N0} files/s); metadata: {3:N0}/{4:N0} files, peak {5} concurrent workers" -f $progress.ElapsedSeconds, $progress.EnumerationSeconds, $progress.FilesPerSecond, $progress.MetadataCompleted, $progress.MetadataTotal, $progress.PeakMetadataWorkers)
 Write-Host ("Issues: {0:N0}; skipped reparse entries: {1:N0}; owner failures: {2:N0}" -f $progress.Issues, $progress.Skipped, $progress.OwnerFailures)
 $correlated = @($result.Files | Where-Object AuditStatus -eq 'Correlated server write').Count
 Write-Host ("Audited writers correlated: {0:N0} of {1:N0} matches" -f $correlated, $result.Files.Count)

@@ -1,6 +1,6 @@
 # Work Track
 
-**Version 0.3.0** — a straightforward, read-only Windows file activity browser for engineering folders, mapped network drives and local drives.
+**Version 0.4.0** — a straightforward, read-only Windows file activity browser for engineering folders, mapped network drives and local drives.
 
 ## How to use
 
@@ -8,7 +8,7 @@
 2. Double-click **Start-Work-Track.cmd** (Windows PowerShell 5.1).
 3. Enter or browse to the network folder, for example `X:\Engineering` or `\\server\share\Engineering`.
 4. Select the **From** and **To** dates using the calendar dropdowns, then click **Scan**.
-5. Review the matching files. Click any column to sort, optionally filter by file type or search, and export the displayed records to CSV.
+5. Matching files appear while enumeration is running. Ownership and document metadata are filled in afterward; pending fields are marked. When scanning finishes, click a column to sort, optionally filter by type or search, and export the displayed records to CSV.
 
 Both selected dates are inclusive, using the local Windows calendar and time zone. The default is the most recent 30 calendar days including today. All accessible subfolders are included; junctions and other reparse entries are skipped to avoid loops and unexpected traversal.
 
@@ -45,13 +45,15 @@ A correlated write is evidence of a file-write operation, not proof of a complet
 .\Work-Track.ps1 -Path 'X:\Engineering' -From '2026-11-01' -To '2026-11-30' -CsvPath '.\November.csv'
 ```
 
-Omit `-CsvPath` to open the GUI with the supplied folder and dates. Use `-NoOwner` or `-NoDocumentMetadata` for a quicker scan. Existing headless `-Mode Before` and `-Mode All` remain supported for automation; the desktop app is date-range only. See `Get-Help .\Work-Track.ps1` for parameters.
+Omit `-CsvPath` to open the GUI with the supplied folder and dates. Use `-NoOwner` or `-NoDocumentMetadata` for a quicker scan. `-MetadataWorkers 4` sets the bounded lookup concurrency (1–8; also available in Settings). Existing headless `-Mode Before` and `-Mode All` remain supported for automation; the desktop app is date-range only. See `Get-Help .\Work-Track.ps1` for parameters.
 
 ## Design and privacy
 
 - Windows PowerShell 5.1 launches an original Windows Forms app and compiles the C# native scanning engine on startup; no third-party packages or admin privileges are normally required for file listing.
-- Native Unicode Windows enumeration obtains timestamps and file sizes in batches. Owner queries and optional embedded document metadata reads happen only on date-matching files.
-- Scans run in the background with progress and cooperative cancellation. A pending network request can delay cancellation. The virtual results list avoids creating an interface row for every file up front.
+- **Stage 1 — enumerate:** native Unicode Windows enumeration obtains folder names, timestamps, and file sizes in batches and publishes date matches without waiting for file-owner or Office metadata queries.
+- **Stage 2 — enrich:** only matching files needing additional metadata are processed with a bounded worker pool (default 4, adjustable 1–8). Unsupported document formats are skipped, and owner SID translations are shared and cached. Existing authorized audit correlation runs after enrichment. Enumeration-only scans skip metadata workers.
+- The interface reads bounded batches of discovered rows and immutable metadata snapshots, using a virtual results list. It does not request one network read per interface row. Sorting, filtering and export use the completed in-memory result, without rescanning the drive. During scanning, rows are shown in discovery order; sorting, filtering and export become available when the scan concludes.
+- Progress reports elapsed time, enumeration files per second, metadata completion and worker activity. A cancelled scan retains discovered rows, labels unfinished metadata, and omits incomplete audit attribution. A pending SMB operation can delay cooperative cancellation. A higher worker count is not necessarily faster; use 1–2 workers on heavily loaded shares.
 - The scanner requests only read access and does not change file contents, permissions or last-write timestamps. Optional read activity can affect access timestamps under Windows policy.
 - No elevation, file-server policy changes, passwords, database, cloud upload or persistent monitoring are required. Server Security log access must be separately authorized. Audit settings are kept only in the running app.
 - Access failures and skipped entries are counted, with exportable issue details. A cancelled scan can display/export partial results; an inaccessible root is not reported as an empty successful scan.
@@ -62,9 +64,10 @@ Omit `-CsvPath` to open the GUI with the supplied folder and dates. Use `-NoOwne
 ```powershell
 powershell.exe -NoProfile -STA -File .\tests\Scanner.Tests.ps1
 powershell.exe -NoProfile -STA -File .\tests\WriterEvidence.Tests.ps1
+powershell.exe -NoProfile -STA -File .\tests\Performance.Tests.ps1
 ```
 
-GitHub Actions runs native scanning, date boundary, ownership, CSV, junction, cancellation, GUI construction, and writer evidence tests. Live network performance, full interactive layout, and live audit access still require workstation testing.
+GitHub Actions runs native scanning, date boundary, ownership, CSV, junction, cancellation, GUI construction, writer evidence, staged preview, metadata cancellation, worker bounds, concurrent issue collection, and serial/parallel equivalence tests. The local test fixture prints timing for 1 and 4 workers and enumeration-only mode; it is not an SMB benchmark. Live network performance, full interactive layout, and live audit access still require workstation testing.
 
 ## License
 

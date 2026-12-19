@@ -1,16 +1,20 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace WorkTrack
 {
     public enum ScanMode { Range, Before, All }
+    public enum ScanStage { Ready, Enumerating, Enriching, Auditing, Completed }
 
     public sealed class ScanOptions
     {
@@ -21,6 +25,8 @@ namespace WorkTrack
         public bool IncludeOwner { get; private set; }
         public bool IncludeDocumentMetadata { get; private set; }
         public AuditOptions Audit { get; private set; }
+        public const int DefaultMetadataWorkers = 4, MaxMetadataWorkers = 8;
+        public int MetadataWorkers { get; private set; }
         private readonly DateTime startUtc, endUtc;
 
         public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner)
@@ -28,6 +34,10 @@ namespace WorkTrack
 
         public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner,
             bool includeDocumentMetadata, AuditOptions audit)
+            : this(root, mode, from, to, includeOwner, includeDocumentMetadata, audit, DefaultMetadataWorkers) { }
+
+        public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner,
+            bool includeDocumentMetadata, AuditOptions audit, int metadataWorkers)
         {
             if (String.IsNullOrWhiteSpace(root)) throw new ArgumentException("Choose a folder first.");
             if (!Enum.IsDefined(typeof(ScanMode), mode)) throw new ArgumentOutOfRangeException("mode");
@@ -37,6 +47,9 @@ namespace WorkTrack
             To = DateTime.SpecifyKind(to.Date, DateTimeKind.Local);
             IncludeOwner = includeOwner;
             IncludeDocumentMetadata = includeDocumentMetadata; Audit = audit;
+            if (metadataWorkers < 1 || metadataWorkers > MaxMetadataWorkers)
+                throw new ArgumentOutOfRangeException("metadataWorkers", "Choose 1–8 metadata workers.");
+            MetadataWorkers = metadataWorkers;
             if (mode == ScanMode.Range && To < From) throw new ArgumentException("End date must be on or after start date.");
             startUtc = mode == ScanMode.All ? DateTime.MinValue : From.ToUniversalTime();
             endUtc = mode == ScanMode.Range ? To.AddDays(1).ToUniversalTime() : DateTime.MaxValue;
@@ -112,6 +125,8 @@ namespace WorkTrack
         public long Bytes { get; internal set; }
         public string FullPath { get { return Scanner.Join(Folder, Name); } }
         public DateTime ModifiedLocal { get { return ModifiedUtc.ToLocalTime(); } }
+        internal FileRecord Copy() { return (FileRecord)MemberwiseClone(); }
+        internal bool NeedsMetadata { get { return OwnerStatus == "Pending" || DocumentStatus == "Pending"; } }
 
         // A single convenient review field, always accompanied by its evidence.
         // Conflicting server evidence is never resolved using application metadata.
@@ -121,7 +136,8 @@ namespace WorkTrack
             {
                 if (AuditStatus == "Correlated server write" && !String.IsNullOrWhiteSpace(AuditWriter)) return AuditWriter;
                 if (AuditStatus == "Conflicting audited accounts") return "Unknown";
-                return String.IsNullOrWhiteSpace(DocumentLastSavedBy) ? "Unknown" : DocumentLastSavedBy;
+                if (!String.IsNullOrWhiteSpace(DocumentLastSavedBy)) return DocumentLastSavedBy;
+                return AuditStatus == "Audit pending" || DocumentStatus == "Pending" ? "Pending" : "Unknown";
             }
         }
         public string SavedByEvidence
@@ -131,6 +147,8 @@ namespace WorkTrack
                 if (AuditStatus == "Correlated server write" && !String.IsNullOrWhiteSpace(AuditWriter)) return "Server write (correlated)";
                 if (AuditStatus == "Conflicting audited accounts") return "Audit conflict";
                 if (!String.IsNullOrWhiteSpace(DocumentLastSavedBy)) return "Office metadata (unverified)";
+                if (DocumentStatus == "Pending" && AuditStatus != "Audit pending") return "Document metadata pending";
+                if (DocumentStatus == "Cancelled; not read" && AuditStatus == "Audit not configured") return "Document metadata cancelled";
                 return String.IsNullOrWhiteSpace(AuditStatus) ? "Unknown" : AuditStatus;
             }
         }
@@ -144,17 +162,126 @@ namespace WorkTrack
         public string Message { get; internal set; }
     }
 
+    public sealed class PreviewRow
+    {
+        public int Index { get; internal set; }
+        public FileRecord File { get; internal set; }
+    }
+
+    public sealed class PreviewBatch
+    {
+        public PreviewRow[] Discovered { get; internal set; }
+        public PreviewRow[] Updated { get; internal set; }
+        public int NextDiscovery { get; internal set; }
+        public int NextUpdate { get; internal set; }
+    }
+
     public sealed class ScanProgress
     {
-        internal long files, directories, matches, issues, skipped, ownerFailures;
+        internal long files, directories, matches, issues, skipped, ownerFailures, metadataTotal, metadataCompleted;
+        private int activeMetadata, peakMetadata, workerLimit, stage;
+        private long startTicks, enumerationEndTicks, finishTicks;
         public long Files { get { return Interlocked.Read(ref files); } }
         public long Directories { get { return Interlocked.Read(ref directories); } }
         public long Matches { get { return Interlocked.Read(ref matches); } }
         public long Issues { get { return Interlocked.Read(ref issues); } }
         public long Skipped { get { return Interlocked.Read(ref skipped); } }
         public long OwnerFailures { get { return Interlocked.Read(ref ownerFailures); } }
+        public long MetadataTotal { get { return Interlocked.Read(ref metadataTotal); } }
+        public long MetadataCompleted { get { return Interlocked.Read(ref metadataCompleted); } }
+        public int MetadataWorkers { get { return Volatile.Read(ref workerLimit); } }
+        public int ActiveMetadataWorkers { get { return Volatile.Read(ref activeMetadata); } }
+        public int PeakMetadataWorkers { get { return Volatile.Read(ref peakMetadata); } }
+        public ScanStage Stage { get { return (ScanStage)Volatile.Read(ref stage); } }
+        public double ElapsedSeconds { get { return Seconds(Interlocked.Read(ref finishTicks)); } }
+        public double EnumerationSeconds { get { return Seconds(Interlocked.Read(ref enumerationEndTicks)); } }
+        public double FilesPerSecond { get { double time = EnumerationSeconds; return time > 0 ? Files / time : 0; } }
         private volatile string currentFolder = "";
         public string CurrentFolder { get { return currentFolder; } internal set { currentFolder = value; } }
+
+        // Preview storage is opt-in and holds only row references plus one changed index per
+        // enriched row. Published records are never subsequently mutated by a worker.
+        private readonly object previewLock = new object();
+        private List<FileRecord> previewRows;
+        private List<int> previewChanges;
+        public ScanProgress() : this(false) { }
+        public ScanProgress(bool enablePreview)
+        {
+            if (enablePreview) { previewRows = new List<FileRecord>(); previewChanges = new List<int>(); }
+        }
+        private double Seconds(long end)
+        {
+            long start = Interlocked.Read(ref startTicks);
+            if (start == 0) return 0;
+            if (end == 0) end = Stopwatch.GetTimestamp();
+            return Math.Max(0, (double)(end - start) / Stopwatch.Frequency);
+        }
+        internal void Begin(int workers)
+        {
+            if (Interlocked.CompareExchange(ref startTicks, Stopwatch.GetTimestamp(), 0) != 0)
+                throw new InvalidOperationException("Use a new ScanProgress for each scan.");
+            Volatile.Write(ref workerLimit, workers); SetStage(ScanStage.Enumerating);
+        }
+        internal void SetStage(ScanStage value) { Volatile.Write(ref stage, (int)value); }
+        internal void EndEnumeration() { Interlocked.CompareExchange(ref enumerationEndTicks, Stopwatch.GetTimestamp(), 0); }
+        internal void Finish()
+        {
+            EndEnumeration(); Interlocked.Exchange(ref finishTicks, Stopwatch.GetTimestamp()); SetStage(ScanStage.Completed);
+        }
+        internal void BeginMetadata()
+        {
+            int active = Interlocked.Increment(ref activeMetadata);
+            int previous;
+            do { previous = Volatile.Read(ref peakMetadata); if (previous >= active) break; }
+            while (Interlocked.CompareExchange(ref peakMetadata, active, previous) != previous);
+        }
+        internal void EndMetadata(bool attempted)
+        {
+            if (attempted) Interlocked.Increment(ref metadataCompleted);
+            Interlocked.Decrement(ref activeMetadata);
+        }
+        internal void PublishDiscovered(FileRecord file)
+        {
+            lock (previewLock) { if (previewRows != null) previewRows.Add(file); }
+        }
+        internal void PublishEnriched(int index, FileRecord file)
+        {
+            lock (previewLock)
+            {
+                if (previewRows == null) return;
+                previewRows[index] = file; previewChanges.Add(index);
+            }
+        }
+
+        // Consumer cursors avoid copying the whole results list on each UI tick.
+        // Changed indices can precede discovery; a later discovery returns the latest snapshot.
+        public PreviewBatch ReadPreview(int discoveryCursor, int updateCursor, int limit)
+        {
+            if (discoveryCursor < 0 || updateCursor < 0 || limit < 1 || limit > 8192)
+                throw new ArgumentOutOfRangeException("limit", "Use non-negative cursors and a batch size of 1–8192.");
+            lock (previewLock)
+            {
+                if (previewRows == null) return new PreviewBatch { Discovered = new PreviewRow[0], Updated = new PreviewRow[0],
+                    NextDiscovery = discoveryCursor, NextUpdate = updateCursor };
+                if (discoveryCursor > previewRows.Count || updateCursor > previewChanges.Count)
+                    throw new ArgumentException("Preview cursor exceeds published results.");
+                int count = Math.Min(limit, previewRows.Count - discoveryCursor);
+                var discovered = new PreviewRow[count];
+                for (int i = 0; i < count; i++) discovered[i] = new PreviewRow { Index = discoveryCursor + i, File = previewRows[discoveryCursor + i] };
+                int changes = Math.Min(limit, previewChanges.Count - updateCursor);
+                var updated = new PreviewRow[changes];
+                for (int i = 0; i < changes; i++)
+                {
+                    int index = previewChanges[updateCursor + i];
+                    updated[i] = new PreviewRow { Index = index, File = previewRows[index] };
+                }
+                return new PreviewBatch { Discovered = discovered, Updated = updated, NextDiscovery = discoveryCursor + count, NextUpdate = updateCursor + changes };
+            }
+        }
+        public void ReleasePreview()
+        {
+            lock (previewLock) { previewRows = null; previewChanges = null; }
+        }
     }
 
     public sealed class ScanResult
@@ -217,11 +344,14 @@ namespace WorkTrack
         internal static void Issue(ScanResult result, string path, string operation, int code, string message)
         {
             Interlocked.Increment(ref result.Progress.issues);
-            if (result.Issues.Count < IssueLimit)
-                result.Issues.Add(new ScanIssue { Path = path, Operation = operation, Code = code, Message = message ?? new Win32Exception(code).Message });
+            lock (result.Issues)
+            {
+                if (result.Issues.Count < IssueLimit)
+                    result.Issues.Add(new ScanIssue { Path = path, Operation = operation, Code = code, Message = message ?? new Win32Exception(code).Message });
+            }
         }
 
-        private static void Owner(FileRecord file, ScanResult result, Dictionary<string, string> cache)
+        private static void Owner(FileRecord file, ScanResult result, ConcurrentDictionary<string, Lazy<string>> cache)
         {
             IntPtr sid, descriptor;
             uint code = GetNamedSecurityInfoW(file.FullPath.Length < 260 ? file.FullPath : Native(file.FullPath),
@@ -237,14 +367,16 @@ namespace WorkTrack
                 }
                 var securityId = new SecurityIdentifier(sid);
                 string key = securityId.Value;
-                string account;
-                if (!cache.TryGetValue(key, out account))
-                {
-                    try { account = securityId.Translate(typeof(NTAccount)).Value; }
-                    catch (IdentityNotMappedException) { account = key; }
-                    catch (SystemException) { account = key; }
-                    cache[key] = account;
-                }
+                Lazy<string> resolved;
+                if (!cache.TryGetValue(key, out resolved))
+                    resolved = cache.GetOrAdd(key, delegate(string ignored) {
+                        return new Lazy<string>(delegate {
+                            try { return securityId.Translate(typeof(NTAccount)).Value; }
+                            catch (IdentityNotMappedException) { return key; }
+                            catch (SystemException) { return key; }
+                        }, LazyThreadSafetyMode.ExecutionAndPublication);
+                    });
+                string account = resolved.Value;
                 file.Owner = account;
                 file.OwnerStatus = account == key ? "SID only" : "Resolved";
             }
@@ -255,7 +387,26 @@ namespace WorkTrack
         {
             if (options == null) throw new ArgumentNullException("options");
             var result = new ScanResult { Progress = progress ?? new ScanProgress() };
-            var owners = new Dictionary<string, string>(StringComparer.Ordinal);
+            result.Progress.Begin(options.MetadataWorkers);
+            try
+            {
+                if (!token.IsCancellationRequested) Enumerate(options, result, token);
+                result.Progress.EndEnumeration();
+                if (!result.RootFailed) Enrich(options, result, token);
+                if (!result.RootFailed && options.Audit != null && result.Files.Count != 0)
+                {
+                    // Keep previously published snapshots immutable while audit evidence is correlated.
+                    for (int i = 0; i < result.Files.Count; i++) result.Files[i] = result.Files[i].Copy();
+                    result.Progress.SetStage(ScanStage.Auditing);
+                    AuditEvidence.Read(result, options, token);
+                }
+                return result;
+            }
+            finally { result.Cancelled = token.IsCancellationRequested; result.Progress.Finish(); }
+        }
+
+        private static void Enumerate(ScanOptions options, ScanResult result, CancellationToken token)
+        {
             var pending = new Stack<string>();
             // Validate selected root. A share root may reject GetFileAttributes on some SMB servers;
             // directory enumeration below is authoritative for such roots.
@@ -266,12 +417,12 @@ namespace WorkTrack
                 {
                     int error = Marshal.GetLastWin32Error();
                     Issue(result, options.Root, "Open root", error, null);
-                    result.RootFailed = true; return result;
+                    result.RootFailed = true; return;
                 }
                 if ((attributes & DirectoryAttribute) == 0)
                 {
                     Issue(result, options.Root, "Open root", 0, "The selected path is not a directory.");
-                    result.RootFailed = true; return result;
+                    result.RootFailed = true; return;
                 }
             }
             pending.Push(options.Root);
@@ -334,17 +485,18 @@ namespace WorkTrack
                             Folder = folder, Name = data.Name,
                             Extension = String.IsNullOrEmpty(extension) ? "" : extension.ToLowerInvariant(),
                             ModifiedUtc = utc, Bytes = ((long)data.SizeHigh << 32) | data.SizeLow,
-                            Owner = "", OwnerStatus = options.IncludeOwner ? "Unavailable" : "Not requested",
-                            DocumentLastSavedBy = "", DocumentStatus = "Not requested",
+                            Owner = "", OwnerStatus = options.IncludeOwner ? "Pending" : "Not requested",
+                            DocumentLastSavedBy = "", DocumentStatus = !options.IncludeDocumentMetadata ? "Not requested" :
+                                DocumentEvidence.Supports(extension) ? "Pending" : "Unsupported format",
                             AuditWriter = "", AuditRecordId = "", AuditComputer = "", AuditSid = "", AuditObjectPath = "",
                             AuditSource = options.Audit == null ? "" : (options.Audit.EventLogPath.Length == 0 ? "Live Security log" : "EVTX export"),
                             AuditWindowSeconds = options.Audit == null ? (int?)null : options.Audit.ToleranceSeconds,
                             AuditStatus = options.Audit == null ? "Audit not configured" : "Audit pending"
                         };
-                        if (options.IncludeOwner) Owner(file, result, owners);
-                        if (options.IncludeDocumentMetadata && !token.IsCancellationRequested) DocumentEvidence.Read(file, result);
                         result.Files.Add(file);
+                        if (file.NeedsMetadata) Interlocked.Increment(ref result.Progress.metadataTotal);
                         Interlocked.Increment(ref result.Progress.matches);
+                        result.Progress.PublishDiscovered(file);
                     }
                     while (FindNextFileW(handle, out data));
                     // Capture last error immediately after the native call, before any further native work.
@@ -353,9 +505,71 @@ namespace WorkTrack
                         Issue(result, folder, "Continue enumeration", nextError, null);
                 }
             }
-            if (!result.RootFailed) AuditEvidence.Read(result, options, token);
-            result.Cancelled = token.IsCancellationRequested;
-            return result;
+        }
+
+        internal static void Enrich(ScanOptions options, ScanResult result, CancellationToken token)
+        {
+            if (result.Progress.MetadataTotal == 0) return;
+            result.Progress.SetStage(ScanStage.Enriching);
+            result.Progress.CurrentFolder = "Reading matching file metadata";
+            var ownerCache = new ConcurrentDictionary<string, Lazy<string>>(StringComparer.Ordinal);
+            // Parallel.For uses a bounded number of workers, not a task per file. Keep
+            // the source list read-only while workers create and publish snapshots.
+            var enriched = new FileRecord[result.Files.Count];
+            try
+            {
+                if (!token.IsCancellationRequested)
+                    Parallel.For(0, result.Files.Count, new ParallelOptions { MaxDegreeOfParallelism = options.MetadataWorkers, CancellationToken = token },
+                        delegate(int index)
+                        {
+                            var source = result.Files[index];
+                            if (!source.NeedsMetadata) return;
+                            token.ThrowIfCancellationRequested();
+                            var file = source.Copy();
+                            result.Progress.BeginMetadata();
+                            bool attempted = false;
+                            try
+                            {
+                                if (file.OwnerStatus == "Pending" && !token.IsCancellationRequested)
+                                {
+                                    try { Owner(file, result, ownerCache); }
+                                    catch (Exception ex)
+                                    {
+                                        file.OwnerStatus = "Unavailable";
+                                        Interlocked.Increment(ref result.Progress.ownerFailures);
+                                        Issue(result, file.FullPath, "Read owner", 0, ex.Message);
+                                    }
+                                }
+                                if (file.DocumentStatus == "Pending" && !token.IsCancellationRequested)
+                                    DocumentEvidence.Read(file, result);
+                                attempted = !file.NeedsMetadata;
+                                CancelPending(file);
+                                enriched[index] = file;
+                                result.Progress.PublishEnriched(index, file);
+                            }
+                            finally { result.Progress.EndMetadata(attempted); }
+                        });
+            }
+            catch (OperationCanceledException) { if (!token.IsCancellationRequested) throw; }
+            // Only the scan coordinator writes to the List. Unfinished metadata is
+            // explicitly labelled, including rows cancelled before work began.
+            for (int i = 0; i < result.Files.Count; i++)
+            {
+                if (enriched[i] != null) result.Files[i] = enriched[i];
+                else if (result.Files[i].NeedsMetadata)
+                {
+                    var file = result.Files[i].Copy();
+                    CancelPending(file);
+                    result.Files[i] = file;
+                    result.Progress.PublishEnriched(i, file);
+                }
+            }
+        }
+
+        private static void CancelPending(FileRecord file)
+        {
+            if (file.OwnerStatus == "Pending") file.OwnerStatus = "Cancelled; not read";
+            if (file.DocumentStatus == "Pending") file.DocumentStatus = "Cancelled; not read";
         }
     }
 

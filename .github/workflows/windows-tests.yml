@@ -17,3 +17,6 @@ jobs:
       - name: Test Office last-saved-by and Windows audit correlation
         shell: powershell
         run: .\tests\WriterEvidence.Tests.ps1
+      - name: Test staged scanning, preview consistency and bounded metadata concurrency
+        shell: powershell
+        run: .\tests\Performance.Tests.ps1

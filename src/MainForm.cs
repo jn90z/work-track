@@ -32,13 +32,19 @@ namespace WorkTrack
         private AuditOptions audit;
         private string auditClientRoot;
         private bool includeOwner, includeDocument, populating, stale;
-        private int sortColumn = 2;
+        private int sortColumn = 2, metadataWorkers, discoveryCursor, updateCursor;
         private bool ascending;
         private readonly string[] columnNames = { "File name", "Folder path", "Date modified", "Last saved by", "Writer evidence", "File owner", "Type", "Size" };
 
         public MainForm(string initialPath, DateTime initialFrom, DateTime initialTo,
             bool readOwner, bool readDocument, AuditOptions initialAudit)
+            : this(initialPath, initialFrom, initialTo, readOwner, readDocument, initialAudit, ScanOptions.DefaultMetadataWorkers) { }
+
+        public MainForm(string initialPath, DateTime initialFrom, DateTime initialTo,
+            bool readOwner, bool readDocument, AuditOptions initialAudit, int workerCount)
         {
+            if (workerCount < 1 || workerCount > ScanOptions.MaxMetadataWorkers) throw new ArgumentOutOfRangeException("workerCount");
+            metadataWorkers = workerCount;
             includeOwner = readOwner; includeDocument = readDocument; audit = initialAudit;
             if (audit != null) auditClientRoot = ScanOptions.Normalize(initialPath);
             Text = "Work Track";
@@ -141,6 +147,7 @@ namespace WorkTrack
             files.RetrieveVirtualItem += RetrieveFile;
             files.ColumnClick += delegate(object sender, ColumnClickEventArgs e)
             {
+                if (job != null) return; // Keep stable row indices while live snapshots arrive.
                 if (sortColumn == e.Column) ascending = !ascending;
                 else { sortColumn = e.Column; ascending = e.Column != 2 && e.Column != 7; }
                 FilterResults();
@@ -169,8 +176,12 @@ namespace WorkTrack
 
         public static void ShowApp(string path, DateTime from, DateTime to, bool owner, bool document, AuditOptions audit)
         {
+            ShowApp(path, from, to, owner, document, audit, ScanOptions.DefaultMetadataWorkers);
+        }
+        public static void ShowApp(string path, DateTime from, DateTime to, bool owner, bool document, AuditOptions audit, int workers)
+        {
             Application.EnableVisualStyles();
-            using (var window = new MainForm(path, from, to, owner, document, audit)) Application.Run(window);
+            using (var window = new MainForm(path, from, to, owner, document, audit, workers)) Application.Run(window);
         }
 
         protected override void Dispose(bool disposing)
@@ -198,7 +209,8 @@ namespace WorkTrack
             bool busy = job != null;
             root.Enabled = browse.Enabled = from.Enabled = to.Enabled = settings.Enabled = scan.Enabled = !busy;
             cancel.Enabled = busy && cancellation != null && !cancellation.IsCancellationRequested;
-            search.Enabled = fileType.Enabled = files.Enabled = !busy && result != null && !result.RootFailed;
+            search.Enabled = fileType.Enabled = !busy && result != null && !result.RootFailed;
+            files.Enabled = busy || (result != null && !result.RootFailed);
             export.Enabled = !busy && result != null && !result.RootFailed && !stale;
             issues.Enabled = !busy && result != null && result.Progress.Issues > 0;
         }
@@ -226,14 +238,14 @@ namespace WorkTrack
             ScanOptions options;
             try
             {
-                var preliminary = new ScanOptions(root.Text, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, null);
+                var preliminary = new ScanOptions(root.Text, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, null, metadataWorkers);
                 AuditOptions applied = MappingMatches(preliminary.Root) ? audit : null;
                 if (audit != null && applied == null)
                 {
                     if (MessageBox.Show(this, "The selected folder is different from the saved audit mapping. Scan without server audit?\nYou can update the mapping in Settings.",
                         "Writer audit mapping", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
                 }
-                options = new ScanOptions(preliminary.Root, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, applied);
+                options = new ScanOptions(preliminary.Root, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, applied, metadataWorkers);
             }
             catch (Exception ex) { Error(ex.Message); return; }
 
@@ -242,10 +254,12 @@ namespace WorkTrack
             try
             {
                 files.VirtualListSize = 0; visible.Clear();
+                for (int i = 0; i < columnNames.Length; i++) files.Columns[i].Text = columnNames[i];
                 search.Clear(); fileType.Items.Clear(); fileType.Items.Add(new TypeChoice(null, 0)); fileType.SelectedIndex = 0;
             }
             finally { populating = false; }
-            progress = new ScanProgress(); cancellation = new CancellationTokenSource();
+            discoveryCursor = updateCursor = 0;
+            progress = new ScanProgress(true); cancellation = new CancellationTokenSource();
             var token = cancellation.Token; var current = progress;
             job = Task.Factory.StartNew(delegate { return Scanner.Run(options, current, token); },
                 CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
@@ -258,24 +272,60 @@ namespace WorkTrack
             return o.Root + "  |  " + o.From.ToString("yyyy-MM-dd") + " through " + o.To.ToString("yyyy-MM-dd") +
                 (o.Audit == null ? "  |  Server audit not configured for this scan" : "  |  Server audit: " + o.Audit.Server);
         }
+        private void RefreshPreview()
+        {
+            // At most one bounded batch of new and enriched snapshots per timer tick.
+            // Keep live rows in discovery order so metadata updates can address stable indices.
+            PreviewBatch batch = progress.ReadPreview(discoveryCursor, updateCursor, 4096);
+            discoveryCursor = batch.NextDiscovery; updateCursor = batch.NextUpdate;
+            if (batch.Discovered.Length == 0 && batch.Updated.Length == 0) return;
+            files.BeginUpdate();
+            try
+            {
+                foreach (var row in batch.Discovered) visible.Add(row.File);
+                foreach (var row in batch.Updated)
+                    if (row.Index < visible.Count) visible[row.Index] = row.File;
+                if (files.VirtualListSize != visible.Count) files.VirtualListSize = visible.Count;
+                files.Invalidate();
+            }
+            finally { files.EndUpdate(); }
+        }
         private void Poll()
         {
             if (job == null) return;
-            if (!cancellation.IsCancellationRequested)
-                status.Text = String.Format("{0:N0} matches / {1:N0} files scanned", progress.Matches, progress.Files);
-            progressText.Text = progress.CurrentFolder;
-            if (!job.IsCompleted) return;
+            if (!job.IsCompleted)
+            {
+                RefreshPreview();
+                if (!cancellation.IsCancellationRequested)
+                {
+                    switch (progress.Stage)
+                    {
+                        case ScanStage.Enriching:
+                            status.Text = String.Format("Metadata: {0:N0}/{1:N0}  |  {2:N0} matches", progress.MetadataCompleted, progress.MetadataTotal, progress.Matches); break;
+                        case ScanStage.Auditing:
+                            status.Text = String.Format("Correlating audit | {0:N0} matches", progress.Matches); break;
+                        default:
+                            status.Text = String.Format("{0:N0} matches / {1:N0} files scanned", progress.Matches, progress.Files); break;
+                    }
+                }
+                string workerText = progress.Stage == ScanStage.Enriching ? String.Format("  |  {0}/{1} metadata workers", progress.ActiveMetadataWorkers, progress.MetadataWorkers) : "";
+                progressText.Text = String.Format("{0:N1}s  |  {1:N0} files/s{2}  |  {3}", progress.ElapsedSeconds, progress.FilesPerSecond, workerText, progress.CurrentFolder);
+                return;
+            }
             pollTimer.Stop();
             try
             {
                 result = job.GetAwaiter().GetResult();
                 PopulateTypes();
                 FilterResults();
-                progressText.Text = String.Format("{0:N0} folders  |  {1:N0} issues  |  {2:N0} reparse entries skipped",
-                    result.Progress.Directories, result.Progress.Issues, result.Progress.Skipped);
+                progressText.Text = String.Format("{0:N1}s total  |  {1:N0} files/s enumeration  |  {2:N0} folders  |  {3:N0} issues  |  {4:N0} skipped",
+                    result.Progress.ElapsedSeconds, result.Progress.FilesPerSecond, result.Progress.Directories, result.Progress.Issues, result.Progress.Skipped);
             }
-            catch (Exception ex) { result = null; status.Text = "Scan failed"; Error(ex.Message); }
-            finally { job = null; cancellation.Dispose(); cancellation = null; SetControls(); }
+            catch (Exception ex)
+            {
+                result = null; files.VirtualListSize = 0; visible.Clear(); status.Text = "Scan failed"; Error(ex.Message);
+            }
+            finally { progress.ReleasePreview(); job = null; cancellation.Dispose(); cancellation = null; SetControls(); }
         }
 
         private sealed class TypeChoice
@@ -360,12 +410,12 @@ namespace WorkTrack
             if (e.ItemIndex < 0 || e.ItemIndex >= visible.Count) { e.Item = new ListViewItem(""); return; }
             FileRecord f = visible[e.ItemIndex];
             e.Item = new ListViewItem(new[] { f.Name, f.Folder, f.ModifiedLocal.ToString("yyyy-MM-dd HH:mm:ss"),
-                f.SavedByCandidate, f.SavedByEvidence, String.IsNullOrEmpty(f.Owner) ? "Unknown" : f.Owner,
+                f.SavedByCandidate, f.SavedByEvidence, f.OwnerStatus == "Pending" ? "Pending" : String.IsNullOrEmpty(f.Owner) ? "Unknown" : f.Owner,
                 f.Extension.Length == 0 ? "(none)" : f.Extension, SizeText(f.Bytes) });
         }
         private FileRecord SelectedFile()
         {
-            if (job != null || files.SelectedIndices.Count != 1) return null;
+            if (files.SelectedIndices.Count != 1) return null;
             int index = files.SelectedIndices[0]; return index >= 0 && index < visible.Count ? visible[index] : null;
         }
         private void OpenFolder()
@@ -401,6 +451,7 @@ namespace WorkTrack
         private void ExportFiles()
         {
             if (result == null || stale || job != null) return;
+            if (filterTimer.Enabled) { filterTimer.Stop(); FilterResults(); }
             using (var dialog = new SaveFileDialog { Filter = "CSV report (*.csv)|*.csv", FileName = "WorkTrack-" + lastOptions.From.ToString("yyyyMMdd") +
                 "-" + lastOptions.To.ToString("yyyyMMdd") + "-" + DateTime.Now.ToString("HHmmss") + ".csv", OverwritePrompt = true })
             {
@@ -433,12 +484,12 @@ namespace WorkTrack
         }
         private void ShowSettings()
         {
-            using (var dialog = new Form { Text = "Work Track settings", Size = new Size(700, 475),
+            using (var dialog = new Form { Text = "Work Track settings", Size = new Size(700, 510),
                 StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false })
             {
-                var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 3, RowCount = 9 };
+                var grid = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), ColumnCount = 3, RowCount = 10 };
                 grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155)); grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
-                foreach (int height in new[] { 32, 32, 42, 35, 35, 35, 35, 75 })
+                foreach (int height in new[] { 32, 32, 35, 42, 35, 35, 35, 35, 75 })
                     grid.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
                 grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); dialog.Controls.Add(grid);
                 var owner = new CheckBox { Text = "Read Windows file owner", AutoSize = true, Checked = includeOwner };
@@ -446,18 +497,20 @@ namespace WorkTrack
                 var enableAudit = new CheckBox { Text = "Use authorized Windows Server file-write audit records", AutoSize = true, Checked = audit != null };
                 grid.Controls.Add(owner, 0, 0); grid.SetColumnSpan(owner, 3);
                 grid.Controls.Add(document, 0, 1); grid.SetColumnSpan(document, 3);
-                grid.Controls.Add(enableAudit, 0, 2); grid.SetColumnSpan(enableAudit, 3);
+                var workers = new NumericUpDown { Minimum = 1, Maximum = ScanOptions.MaxMetadataWorkers, Value = metadataWorkers, Width = 90 };
+                grid.Controls.Add(LabelFor("Metadata workers"), 0, 2); grid.Controls.Add(workers, 1, 2);
+                grid.Controls.Add(enableAudit, 0, 3); grid.SetColumnSpan(enableAudit, 3);
                 var server = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.Server };
                 var serverFolder = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.ServerRoot };
                 var evtx = new TextBox { Dock = DockStyle.Fill, Text = audit == null ? "" : audit.EventLogPath };
                 var tolerance = new NumericUpDown { Minimum = 1, Maximum = 900, Value = audit == null ? 120 : audit.ToleranceSeconds, Width = 100 };
-                grid.Controls.Add(LabelFor("File server name"), 0, 3); grid.Controls.Add(server, 1, 3); grid.SetColumnSpan(server, 2);
-                grid.Controls.Add(LabelFor("Server-local folder"), 0, 4); grid.Controls.Add(serverFolder, 1, 4); grid.SetColumnSpan(serverFolder, 2);
-                grid.Controls.Add(LabelFor("EVTX (optional)"), 0, 5); grid.Controls.Add(evtx, 1, 5);
-                var select = new Button(); Setup(select, "Browse...", 85); grid.Controls.Add(select, 2, 5);
-                grid.Controls.Add(LabelFor("Window (seconds)"), 0, 6); grid.Controls.Add(tolerance, 1, 6);
+                grid.Controls.Add(LabelFor("File server name"), 0, 4); grid.Controls.Add(server, 1, 4); grid.SetColumnSpan(server, 2);
+                grid.Controls.Add(LabelFor("Server-local folder"), 0, 5); grid.Controls.Add(serverFolder, 1, 5); grid.SetColumnSpan(serverFolder, 2);
+                grid.Controls.Add(LabelFor("EVTX (optional)"), 0, 6); grid.Controls.Add(evtx, 1, 6);
+                var select = new Button(); Setup(select, "Browse...", 85); grid.Controls.Add(select, 2, 6);
+                grid.Controls.Add(LabelFor("Window (seconds)"), 0, 7); grid.Controls.Add(tolerance, 1, 7);
                 var note = new Label { Dock = DockStyle.Fill, Text = "Requires already-configured file-write auditing and authorized log access (or an IT-provided EVTX). The server-local folder must map to the exact selected network folder. Office metadata is unverified; file ownership is not last-editor identity." };
-                grid.Controls.Add(note, 0, 7); grid.SetColumnSpan(note, 3);
+                grid.Controls.Add(note, 0, 8); grid.SetColumnSpan(note, 3);
                 Action toggle = delegate { server.Enabled = serverFolder.Enabled = evtx.Enabled = tolerance.Enabled = select.Enabled = enableAudit.Checked; };
                 enableAudit.CheckedChanged += delegate { toggle(); }; toggle();
                 select.Click += delegate
@@ -466,7 +519,7 @@ namespace WorkTrack
                         if (picker.ShowDialog(dialog) == DialogResult.OK) evtx.Text = picker.FileName;
                 };
                 var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft };
-                grid.Controls.Add(buttons, 0, 8); grid.SetColumnSpan(buttons, 3);
+                grid.Controls.Add(buttons, 0, 9); grid.SetColumnSpan(buttons, 3);
                 var dismiss = new Button { DialogResult = DialogResult.Cancel }; Setup(dismiss, "Cancel", 90); buttons.Controls.Add(dismiss);
                 var save = new Button(); Setup(save, "Save", 90); buttons.Controls.Add(save); dialog.CancelButton = dismiss;
                 save.Click += delegate
@@ -482,7 +535,7 @@ namespace WorkTrack
                             if (MessageBox.Show(dialog, "Confirm exact folder mapping:\n" + client + "\n" + chosen.Server + ": " + chosen.ServerRoot,
                                 "Confirm audit mapping", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
                         }
-                        audit = chosen; auditClientRoot = client; includeOwner = owner.Checked; includeDocument = document.Checked;
+                        audit = chosen; auditClientRoot = client; includeOwner = owner.Checked; includeDocument = document.Checked; metadataWorkers = (int)workers.Value;
                         MarkStale(); dialog.DialogResult = DialogResult.OK;
                     }
                     catch (Exception ex) { MessageBox.Show(dialog, ex.Message, "Settings", MessageBoxButtons.OK, MessageBoxIcon.Error); }

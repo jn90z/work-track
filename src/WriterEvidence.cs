@@ -27,9 +27,11 @@ namespace WorkTrack
         private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
             uint creation, uint flags, IntPtr template);
 
+        public static bool Supports(string extension) { return Extensions.Contains(extension); }
+
         public static void Read(FileRecord file, ScanResult result)
         {
-            if (!Extensions.Contains(file.Extension)) { file.DocumentStatus = "Unsupported format"; return; }
+            if (!Supports(file.Extension)) { file.DocumentStatus = "Unsupported format"; return; }
             file.DocumentStatus = "Metadata unavailable";
             try
             {
