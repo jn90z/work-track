@@ -1,0 +1,16 @@
+name: Windows tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scanner:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test native scanning, dates, ownership, CSV and GUI construction
+        shell: powershell
+        run: .\tests\Scanner.Tests.ps1
