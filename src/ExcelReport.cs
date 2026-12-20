@@ -38,7 +38,9 @@ namespace WorkTrack
             var progress = result.Progress;
             int server = rows.Count(f => f.SavedByEvidence == "Server write (correlated)");
             int office = rows.Count(f => f.SavedByEvidence == "Office metadata (unverified)");
-            string state = result.Cancelled ? "Cancelled - partial results" : progress.Issues > 0 || progress.Skipped > 0 || (options.Audit != null && rows.Any(f => f.AuditStatus != "Correlated server write")) ? "Completed with warnings or attribution gaps" : "Completed";
+            string state = result.Cancelled ? "Cancelled - partial results" :
+                result.MatchLimitReached ? "Preview limit reached - partial results" :
+                result.DiscoveryStopped ? "Discovery stopped early - partial results" : progress.Issues > 0 || progress.Skipped > 0 || (options.Audit != null && rows.Any(f => f.AuditStatus != "Correlated server write")) ? "Completed with warnings or attribution gaps" : "Completed";
             FileStream stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
             try
             {
@@ -71,7 +73,8 @@ namespace WorkTrack
                         s.Row("Scan duration (seconds)", Math.Round(progress.ElapsedSeconds, 2));
                         s.Row("Attribution", "A correlated server write is not proof of a completed save.");
                         s.Row("Office metadata", "Embedded editor names are unverified; ownership is not editor identity.");
-                        s.Row("Report scope", "Counts are a fixed snapshot of the exported rows. Issues describe the whole scan.");
+                        s.Row("Report scope", "Counts are a fixed snapshot of the exported rows. Issues describe the scan performed.");
+                        if (result.IsPartial) s.Row("Coverage", "Partial results only; additional matching files may exist. Not a full daily report.");
                     }
                     using (var s = new Sheet(zip, 2, "Matching files", "Files", new double[] { 40, 64, 23, 32, 34, 30, 14, 19, 75, 23, 29, 32, 36, 23, 28, 20, 34, 75, 42, 18, 35, 23, 36 }, true, true))
                     {

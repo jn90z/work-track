@@ -27,6 +27,7 @@ namespace WorkTrack
         public AuditOptions Audit { get; private set; }
         public const int DefaultMetadataWorkers = 4, MaxMetadataWorkers = 8;
         public int MetadataWorkers { get; private set; }
+        public int MatchLimit { get; private set; }
         private readonly DateTime startUtc, endUtc;
 
         public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner)
@@ -38,6 +39,10 @@ namespace WorkTrack
 
         public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner,
             bool includeDocumentMetadata, AuditOptions audit, int metadataWorkers)
+            : this(root, mode, from, to, includeOwner, includeDocumentMetadata, audit, metadataWorkers, 0) { }
+
+        public ScanOptions(string root, ScanMode mode, DateTime from, DateTime to, bool includeOwner,
+            bool includeDocumentMetadata, AuditOptions audit, int metadataWorkers, int matchLimit)
         {
             if (String.IsNullOrWhiteSpace(root)) throw new ArgumentException("Choose a folder first.");
             if (!Enum.IsDefined(typeof(ScanMode), mode)) throw new ArgumentOutOfRangeException("mode");
@@ -50,6 +55,8 @@ namespace WorkTrack
             if (metadataWorkers < 1 || metadataWorkers > MaxMetadataWorkers)
                 throw new ArgumentOutOfRangeException("metadataWorkers", "Choose 1–8 metadata workers.");
             MetadataWorkers = metadataWorkers;
+            if (matchLimit < 0) throw new ArgumentOutOfRangeException("matchLimit");
+            MatchLimit = matchLimit; // 0 means all matches.
             if (mode == ScanMode.Range && To < From) throw new ArgumentException("End date must be on or after start date.");
             startUtc = mode == ScanMode.All ? DateTime.MinValue : From.ToUniversalTime();
             endUtc = mode == ScanMode.Range ? To.AddDays(1).ToUniversalTime() : DateTime.MaxValue;
@@ -109,6 +116,11 @@ namespace WorkTrack
         public string Extension { get; internal set; }
         public string Owner { get; internal set; }
         public string OwnerStatus { get; internal set; }
+        public string OwnerDisplay
+        {
+            get { return !String.IsNullOrEmpty(Owner) ? Owner : OwnerStatus == "Cancelled; not read" ? "Cancelled" :
+                String.IsNullOrEmpty(OwnerStatus) ? "Unknown" : OwnerStatus; }
+        }
         public string DocumentLastSavedBy { get; internal set; }
         public DateTime? DocumentModifiedUtc { get; internal set; }
         public string DocumentStatus { get; internal set; }
@@ -179,7 +191,10 @@ namespace WorkTrack
     public sealed class ScanProgress
     {
         internal long files, directories, matches, issues, skipped, ownerFailures, metadataTotal, metadataCompleted;
-        private int activeMetadata, peakMetadata, workerLimit, stage;
+        private int activeMetadata, peakMetadata, workerLimit, stage, finishDiscoveryRequested;
+        // Independent of cancellation: stop discovering new paths, but still enrich found files.
+        public void RequestFinishDiscovery() { Interlocked.Exchange(ref finishDiscoveryRequested, 1); }
+        public bool FinishDiscoveryRequested { get { return Volatile.Read(ref finishDiscoveryRequested) != 0; } }
         private long startTicks, enumerationEndTicks, finishTicks;
         public long Files { get { return Interlocked.Read(ref files); } }
         public long Directories { get { return Interlocked.Read(ref directories); } }
@@ -291,6 +306,9 @@ namespace WorkTrack
         public ScanProgress Progress { get; internal set; }
         public bool Cancelled { get; internal set; }
         public bool RootFailed { get; internal set; }
+        public bool MatchLimitReached { get; internal set; }
+        public bool DiscoveryStopped { get; internal set; }
+        public bool IsPartial { get { return Cancelled || MatchLimitReached || DiscoveryStopped; } }
     }
 
     public static class Scanner
@@ -360,7 +378,7 @@ namespace WorkTrack
             {
                 if (code != 0 || sid == IntPtr.Zero)
                 {
-                    file.OwnerStatus = "Unavailable";
+                    file.OwnerStatus = code == 5 ? "Access denied" : "Unavailable";
                     Interlocked.Increment(ref result.Progress.ownerFailures);
                     Issue(result, file.FullPath, "Read owner", (int)code, code == 0 ? "No owner SID returned." : null);
                     return;
@@ -428,6 +446,7 @@ namespace WorkTrack
             pending.Push(options.Root);
             while (pending.Count > 0 && !token.IsCancellationRequested)
             {
+                if (result.Progress.FinishDiscoveryRequested) { result.DiscoveryStopped = true; return; }
                 string folder = pending.Pop();
                 result.Progress.CurrentFolder = folder;
                 Interlocked.Increment(ref result.Progress.directories);
@@ -457,6 +476,7 @@ namespace WorkTrack
                     do
                     {
                         if (token.IsCancellationRequested) break;
+                        if (result.Progress.FinishDiscoveryRequested) { result.DiscoveryStopped = true; return; }
                         if (data.Name == "." || data.Name == "..") continue;
                         if ((data.Attributes & ReparseAttribute) != 0)
                         {
@@ -497,6 +517,11 @@ namespace WorkTrack
                         if (file.NeedsMetadata) Interlocked.Increment(ref result.Progress.metadataTotal);
                         Interlocked.Increment(ref result.Progress.matches);
                         result.Progress.PublishDiscovered(file);
+                        if (options.MatchLimit > 0 && result.Files.Count >= options.MatchLimit)
+                        {
+                            // Conservatively mark partial even if this happens to be the final match.
+                            result.MatchLimitReached = true; return;
+                        }
                     }
                     while (FindNextFileW(handle, out data));
                     // Capture last error immediately after the native call, before any further native work.

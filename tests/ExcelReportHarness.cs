@@ -34,6 +34,12 @@ namespace WorkTrack
             result.Issues.Add(new ScanIssue { Path = @"X:\Engineering\Restricted", Operation = "Enumerate", Code = 5, Message = "Access denied" });
             ExcelReports.Write(Path.Combine(folder, "WorkTrack-Example.xlsx"), result.Files, options, result, "All matching files");
             ExcelReports.Write(Path.Combine(folder, "Filtered.xlsx"), new List<FileRecord> { result.Files[0], result.Files[2] }, options, result, "Type: .dwg");
+            result.MatchLimitReached = true;
+            ExcelReports.Write(Path.Combine(folder, "Preview.xlsx"), new List<FileRecord> { result.Files[0], result.Files[2] }, options, result, "Preview");
+            result.MatchLimitReached = false;
+            result.DiscoveryStopped = true;
+            ExcelReports.Write(Path.Combine(folder, "FinishedEarly.xlsx"), new List<FileRecord> { result.Files[0] }, options, result, "Finish found");
+            result.DiscoveryStopped = false;
             result.Cancelled = true;
             ExcelReports.Write(Path.Combine(folder, "Empty.xlsx"), new List<FileRecord>(), options, result, "No matching files");
             bool protectedExisting = false;

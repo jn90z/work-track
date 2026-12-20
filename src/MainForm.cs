@@ -17,7 +17,8 @@ namespace WorkTrack
         private readonly DateTimePicker from = new DateTimePicker(), to = new DateTimePicker();
         private readonly ComboBox fileType = new ComboBox();
         private readonly Button browse = new Button(), scan = new Button(), cancel = new Button(),
-            settings = new Button(), export = new Button(), issues = new Button();
+            settings = new Button(), export = new Button(), issues = new Button(), quickPreview = new Button();
+        private const int PreviewLimit = 100;
         private readonly ListView files = new ListView();
         private readonly Label status = new Label(), scope = new Label(), progressText = new Label();
         private readonly System.Windows.Forms.Timer pollTimer = new System.Windows.Forms.Timer(),
@@ -77,13 +78,14 @@ namespace WorkTrack
             Setup(browse, "Browse...", 94); pathBar.Controls.Add(browse, 2, 0);
             body.Controls.Add(pathBar, 0, 0);
 
-            var dates = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 8, RowCount = 1 };
+            var dates = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 9, RowCount = 1 };
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 53));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 138));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 35));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 138));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 102));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 94));
+            dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             dates.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 111));
             dates.Controls.Add(LabelFor("From"), 0, 0);
@@ -94,7 +96,8 @@ namespace WorkTrack
             scan.BackColor = Color.FromArgb(27, 93, 159); scan.ForeColor = Color.White;
             dates.Controls.Add(scan, 4, 0);
             Setup(cancel, "Cancel", 87); dates.Controls.Add(cancel, 5, 0);
-            Setup(settings, "Settings...", 102); settings.Name = "SettingsButton"; dates.Controls.Add(settings, 7, 0);
+            Setup(quickPreview, "Preview 100", 124); quickPreview.Name = "QuickPreviewButton"; dates.Controls.Add(quickPreview, 6, 0);
+            Setup(settings, "Settings...", 102); settings.Name = "SettingsButton"; dates.Controls.Add(settings, 8, 0);
             body.Controls.Add(dates, 0, 1);
 
             var toolbar = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 6, RowCount = 1 };
@@ -134,7 +137,16 @@ namespace WorkTrack
             body.Controls.Add(footer, 0, 5);
 
             browse.Click += delegate { BrowseFolder(); };
-            scan.Click += delegate { StartScan(); };
+            scan.Click += delegate { StartScan(0); };
+            quickPreview.Click += delegate
+            {
+                if (job == null) StartScan(PreviewLimit);
+                else if (progress.Stage == ScanStage.Enumerating && !progress.FinishDiscoveryRequested)
+                {
+                    progress.RequestFinishDiscovery(); quickPreview.Enabled = false;
+                    status.Text = "Finishing found files...";
+                }
+            };
             cancel.Click += delegate { if (cancellation != null) { cancellation.Cancel(); cancel.Enabled = false; status.Text = "Cancelling..."; } };
             settings.Click += delegate { ShowSettings(); };
             export.Click += delegate { ExportFiles(); };
@@ -209,10 +221,21 @@ namespace WorkTrack
             bool busy = job != null;
             root.Enabled = browse.Enabled = from.Enabled = to.Enabled = settings.Enabled = scan.Enabled = !busy;
             cancel.Enabled = busy && cancellation != null && !cancellation.IsCancellationRequested;
+            UpdatePreviewControl();
             search.Enabled = fileType.Enabled = !busy && result != null && !result.RootFailed;
             files.Enabled = busy || (result != null && !result.RootFailed);
             export.Enabled = !busy && result != null && !result.RootFailed && !stale;
             issues.Enabled = !busy && result != null && result.Progress.Issues > 0;
+        }
+        private void UpdatePreviewControl()
+        {
+            if (job == null) { quickPreview.Text = "Preview 100"; quickPreview.Enabled = true; }
+            else
+            {
+                quickPreview.Text = "Finish found";
+                quickPreview.Enabled = progress.Stage == ScanStage.Enumerating && progress.Matches > 0 &&
+                    !progress.FinishDiscoveryRequested && !cancellation.IsCancellationRequested;
+            }
         }
         private void MarkStale()
         {
@@ -232,7 +255,7 @@ namespace WorkTrack
         {
             return audit != null && String.Equals(auditClientRoot, selectedRoot, StringComparison.OrdinalIgnoreCase);
         }
-        private void StartScan()
+        private void StartScan(int matchLimit)
         {
             if (job != null) return;
             ScanOptions options;
@@ -245,7 +268,7 @@ namespace WorkTrack
                     if (MessageBox.Show(this, "The selected folder is different from the saved audit mapping. Scan without server audit?\nYou can update the mapping in Settings.",
                         "Writer audit mapping", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
                 }
-                options = new ScanOptions(preliminary.Root, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, applied, metadataWorkers);
+                options = new ScanOptions(preliminary.Root, ScanMode.Range, from.Value, to.Value, includeOwner, includeDocument, applied, metadataWorkers, matchLimit);
             }
             catch (Exception ex) { Error(ex.Message); return; }
 
@@ -270,6 +293,7 @@ namespace WorkTrack
         private static string Describe(ScanOptions o)
         {
             return o.Root + "  |  " + o.From.ToString("yyyy-MM-dd") + " through " + o.To.ToString("yyyy-MM-dd") +
+                (o.MatchLimit > 0 ? "  |  Preview: first " + o.MatchLimit + " found" : "") +
                 (o.Audit == null ? "  |  Server audit not configured for this scan" : "  |  Server audit: " + o.Audit.Server);
         }
         private void RefreshPreview()
@@ -296,6 +320,7 @@ namespace WorkTrack
             if (!job.IsCompleted)
             {
                 RefreshPreview();
+                UpdatePreviewControl();
                 if (!cancellation.IsCancellationRequested)
                 {
                     switch (progress.Stage)
@@ -305,7 +330,8 @@ namespace WorkTrack
                         case ScanStage.Auditing:
                             status.Text = String.Format("Correlating audit | {0:N0} matches", progress.Matches); break;
                         default:
-                            status.Text = String.Format("{0:N0} matches / {1:N0} files scanned", progress.Matches, progress.Files); break;
+                            status.Text = progress.FinishDiscoveryRequested ? "Finishing found files..." :
+                                String.Format("{0:N0} matches / {1:N0} files scanned", progress.Matches, progress.Files); break;
                     }
                 }
                 string workerText = progress.Stage == ScanStage.Enriching ? String.Format("  |  {0}/{1} metadata workers", progress.ActiveMetadataWorkers, progress.MetadataWorkers) : "";
@@ -378,6 +404,7 @@ namespace WorkTrack
             }
             finally { files.EndUpdate(); }
             string state = result.RootFailed ? "Folder inaccessible" : result.Cancelled ? "Cancelled; partial" :
+                result.MatchLimitReached ? "Preview; partial" : result.DiscoveryStopped ? "Finished early; partial" :
                 result.Progress.Issues > 0 || result.Progress.Skipped > 0 ? "Warnings" : "Complete";
             status.Text = stale ? "Click Scan to refresh" : String.Format("{0:N0} of {1:N0} files | {2}", visible.Count, result.Files.Count, state);
         }
@@ -410,7 +437,7 @@ namespace WorkTrack
             if (e.ItemIndex < 0 || e.ItemIndex >= visible.Count) { e.Item = new ListViewItem(""); return; }
             FileRecord f = visible[e.ItemIndex];
             e.Item = new ListViewItem(new[] { f.Name, f.Folder, f.ModifiedLocal.ToString("yyyy-MM-dd HH:mm:ss"),
-                f.SavedByCandidate, f.SavedByEvidence, f.OwnerStatus == "Pending" ? "Pending" : String.IsNullOrEmpty(f.Owner) ? "Unknown" : f.Owner,
+                f.SavedByCandidate, f.SavedByEvidence, f.OwnerDisplay,
                 f.Extension.Length == 0 ? "(none)" : f.Extension, SizeText(f.Bytes) });
         }
         private FileRecord SelectedFile()
@@ -452,7 +479,10 @@ namespace WorkTrack
         {
             if (result == null || stale || job != null) return;
             if (filterTimer.Enabled) { filterTimer.Stop(); FilterResults(); }
-            using (var dialog = new SaveFileDialog { Filter = "Excel workbook (*.xlsx)|*.xlsx|CSV report (*.csv)|*.csv", DefaultExt = "xlsx", AddExtension = true, FileName = "WorkTrack-" + lastOptions.From.ToString("yyyyMMdd") +
+            // A partial report must carry its scope inside the workbook, not only in a filename.
+            bool partial = result.IsPartial;
+            using (var dialog = new SaveFileDialog { Filter = partial ? "Excel workbook - partial (*.xlsx)|*.xlsx" :
+                "Excel workbook (*.xlsx)|*.xlsx|CSV report (*.csv)|*.csv", DefaultExt = "xlsx", AddExtension = true, FileName = (partial ? "WorkTrack-partial-" : "WorkTrack-") + lastOptions.From.ToString("yyyyMMdd") +
                 "-" + lastOptions.To.ToString("yyyyMMdd") + "-" + DateTime.Now.ToString("HHmmss"), OverwritePrompt = true })
             {
                 if (dialog.ShowDialog(this) != DialogResult.OK) return;
@@ -466,9 +496,10 @@ namespace WorkTrack
                         if (search.Text.Trim().Length != 0) scope += "; search: " + search.Text.Trim();
                         ExcelReports.Write(dialog.FileName, visible, lastOptions, result, scope);
                     }
-                    else if (String.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase)) Reports.WriteFiles(dialog.FileName, visible);
+                    else if (!partial && String.Equals(ext, ".csv", StringComparison.OrdinalIgnoreCase)) Reports.WriteFiles(dialog.FileName, visible);
+                    else if (partial) throw new ArgumentException("Partial results require an Excel workbook so the report records its scope.");
                     else throw new ArgumentException("Choose an .xlsx or .csv report filename.");
-                    status.Text = "Exported " + visible.Count.ToString("N0") + " files";
+                    status.Text = "Exported " + visible.Count.ToString("N0") + (partial ? " files (partial)" : " files");
                 }
                 catch (Exception ex) { Error(ex.Message + "\nChoose a new report filename; existing files are never overwritten."); }
             }

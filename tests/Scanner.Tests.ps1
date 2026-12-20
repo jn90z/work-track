@@ -44,6 +44,24 @@ try {
     Assert-True ($all.Files.Count -eq 6) 'All includes every file'
     Assert-True (@($all.Files | Where-Object { $_.OwnerStatus -in @('Resolved', 'SID only') }).Count -eq 6) 'NTFS ownership query returns an identity or SID'
     Assert-True ($all.Files[0].Bytes -eq 4) 'Size metadata'
+    $resolved = @($all.Files | Where-Object OwnerStatus -eq 'Resolved')
+    foreach ($file in $resolved) {
+        Assert-True ($file.Owner -eq (Get-Acl -LiteralPath $file.FullPath).Owner) 'Owner agrees with Windows ACL lookup'
+    }
+    $previewOpts = [WorkTrack.ScanOptions]::new($root, [WorkTrack.ScanMode]::Range, $day, $day, $true, $false, $null, 2, 2)
+    $preview = [WorkTrack.Scanner]::Run($previewOpts, [WorkTrack.ScanProgress]::new($true), [Threading.CancellationToken]::None)
+    Assert-True ($preview.Files.Count -eq 2 -and $preview.MatchLimitReached -and $preview.IsPartial -and -not $preview.Cancelled) 'Preview stops after two date matches, without cancellation'
+    Assert-True ($preview.Progress.MetadataCompleted -eq 2 -and @($preview.Files | Where-Object OwnerStatus -in @('Resolved', 'SID only')).Count -eq 2) 'Preview completes owner lookups'
+    Assert-True (@($preview.Files | Where-Object { $_.ModifiedLocal.Date -ne $day.Date }).Count -eq 0) 'Preview honors date filter'
+    $smallOpts = [WorkTrack.ScanOptions]::new($root, [WorkTrack.ScanMode]::Range, $day, $day, $true, $false, $null, 2, 100)
+    $small = [WorkTrack.Scanner]::Run($smallOpts, [WorkTrack.ScanProgress]::new(), [Threading.CancellationToken]::None)
+    Assert-True ($small.Files.Count -eq 4 -and -not $small.IsPartial) 'Preview below limit completes as a full scan'
+    $stopProgress = [WorkTrack.ScanProgress]::new()
+    $stopProgress.RequestFinishDiscovery()
+    $early = [WorkTrack.Scanner]::Run($smallOpts, $stopProgress, [Threading.CancellationToken]::None)
+    Assert-True ($early.DiscoveryStopped -and $early.IsPartial -and -not $early.Cancelled -and $early.Files.Count -eq 0) 'Finish-discovery request is separate from cancel'
+    Assert-True ($range.Files[0].OwnerDisplay -eq 'Not requested') 'Owner cells distinguish not requested from unknown'
+
     $empty = Run-Scan All $day $day $false (Join-Path $root 'missing')
     Assert-True ($empty.RootFailed -and $empty.Progress.Issues -gt 0) 'Missing root reported as error'
     $emptyDir = Join-Path $root 'empty'
@@ -89,6 +107,8 @@ try {
         Assert-True ($view.VirtualMode) 'Virtual results list'
         Assert-True ($view.Columns.Count -eq 8 -and $view.Columns[3].Text -eq 'Last saved by' -and $view.Columns[4].Text -eq 'Writer evidence') 'Concise file metadata columns and evidence adjacent to candidate'
         Assert-True ($form.Controls.Find('FileTypeFilter', $true).Count -eq 1) 'File type filter'
+        $previewButton = $form.Controls.Find('QuickPreviewButton', $true)[0]
+        Assert-True ($previewButton.Text -eq 'Preview 100' -and $previewButton.Enabled) 'Quick preview action available when idle'
     } finally { $form.Dispose() }
     Write-Host 'All scanner tests passed.'
 }

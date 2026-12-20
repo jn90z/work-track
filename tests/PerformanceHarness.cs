@@ -42,7 +42,7 @@ namespace WorkTrack
             }
             var snapshot = result.Progress.ReadPreview(0, 0, 1);
             return result.Progress.MetadataCompleted == 0 && result.Progress.PeakMetadataWorkers == 0 &&
-                result.Files[0].OwnerStatus == "Cancelled; not read" && result.Files[0].DocumentStatus == "Cancelled; not read" &&
+                result.Files[0].OwnerStatus == "Cancelled; not read" && result.Files[0].OwnerDisplay == "Cancelled" && result.Files[0].DocumentStatus == "Cancelled; not read" &&
                 result.Files[0].SavedByCandidate == "Unknown" && snapshot.Updated[0].File.OwnerStatus == "Cancelled; not read" &&
                 file.OwnerStatus == "Pending";
         }

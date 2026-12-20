@@ -1,6 +1,6 @@
 # Work Track
 
-**Version 0.5.0** — a straightforward, read-only Windows file activity browser for engineering folders, mapped network drives and local drives.
+**Version 0.5.1** — a straightforward, read-only Windows file activity browser for engineering folders, mapped network drives and local drives.
 
 ## How to use
 
@@ -9,6 +9,8 @@
 3. Enter or browse to the network folder, for example `X:\Engineering` or `\\server\share\Engineering`.
 4. Select the **From** and **To** dates using the calendar dropdowns, then click **Scan**.
 5. Matching files appear while enumeration is running. Ownership and document metadata are filled in afterward; pending fields are marked. When scanning finishes, click a column to sort, optionally filter by type or search, and export the displayed records to an Excel workbook or CSV.
+
+For a quick ownership/metadata check, click **Preview 100** instead of Scan. It stops after the first 100 matching files in filesystem discovery order (not necessarily the newest 100), then finishes the enabled metadata lookups for those files. While any scan is finding files, **Finish found** stops enumeration and completes metadata for the discovered matches; **Cancel** stops all remaining work. Preview can still take time if matching files are sparse or SMB requests are slow. Partial results are clearly marked and may be exported as Excel workbooks with a coverage warning (CSV is available for non-partial GUI results).
 
 Both selected dates are inclusive, using the local Windows calendar and time zone. The default is the most recent 30 calendar days including today. All accessible subfolders are included; junctions and other reparse entries are skipped to avoid loops and unexpected traversal.
 
@@ -74,7 +76,7 @@ Omit both output parameters to open the GUI with the supplied folder and dates. 
 - **Stage 1 — enumerate:** native Unicode Windows enumeration obtains folder names, timestamps, and file sizes in batches and publishes date matches without waiting for file-owner or Office metadata queries.
 - **Stage 2 — enrich:** only matching files needing additional metadata are processed with a bounded worker pool (default 4, adjustable 1–8). Unsupported document formats are skipped, and owner SID translations are shared and cached. Existing authorized audit correlation runs after enrichment. Enumeration-only scans skip metadata workers.
 - The interface reads bounded batches of discovered rows and immutable metadata snapshots, using a virtual results list. It does not request one network read per interface row. Sorting, filtering and export use the completed in-memory result, without rescanning the drive. During scanning, rows are shown in discovery order; sorting, filtering and export become available when the scan concludes.
-- Progress reports elapsed time, enumeration files per second, metadata completion and worker activity. A cancelled scan retains discovered rows, labels unfinished metadata, and omits incomplete audit attribution. A pending SMB operation can delay cooperative cancellation. A higher worker count is not necessarily faster; use 1–2 workers on heavily loaded shares.
+- Progress reports elapsed time, enumeration files per second, metadata completion and worker activity. A cancelled scan retains discovered rows, explicitly displays Cancelled instead of Unknown for unfinished owners, labels unfinished metadata, and omits incomplete audit attribution. A pending SMB operation can delay cooperative cancellation. A higher worker count is not necessarily faster; use 1–2 workers on heavily loaded shares.
 - The scanner requests only read access and does not change file contents, permissions or last-write timestamps. Optional read activity can affect access timestamps under Windows policy.
 - No elevation, file-server policy changes, passwords, database, cloud upload or persistent monitoring are required. Server Security log access must be separately authorized. Audit settings are kept only in the running app.
 - Access failures and skipped entries are counted, with exportable issue details. A cancelled scan can display/export partial results; an inaccessible root is not reported as an empty successful scan.

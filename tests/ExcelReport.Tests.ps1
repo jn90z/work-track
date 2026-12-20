@@ -19,7 +19,7 @@ function Cell($doc, [string]$ref) {
     if ($null -eq $node) { throw "Missing cell $ref" }
     return $node.InnerText
 }
-function Verify-Workbook([string]$file, [int]$count, [int]$matches, [string]$range, [bool]$partial) {
+function Verify-Workbook([string]$file, [int]$count, [int]$matches, [string]$range, [string]$statePattern) {
     $stream = [IO.File]::OpenRead($file)
     $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
     try {
@@ -31,7 +31,8 @@ function Verify-Workbook([string]$file, [int]$count, [int]$matches, [string]$ran
         Assert-True ((Cell $summary 'C11') -eq "$count") 'Exported row count'
         Assert-True ((Cell $summary 'C12') -eq "$matches") 'Unfiltered row count'
         Assert-True ((Cell $summary 'C20') -eq '1') 'Scan-wide issue count'
-        Assert-True (((Cell $summary 'C10') -like 'Cancelled*') -eq $partial) 'Partial scan state'
+        Assert-True ((Cell $summary 'C10') -like $statePattern) 'Scan state'
+        if ($statePattern -like '*partial*') { Assert-True ((Cell $summary 'C28') -like 'Partial results only*') 'Coverage warning in partial reports' }
         $files = Read-Part $zip 'xl/worksheets/sheet2.xml'
         Assert-True ($files.SelectSingleNode("//*[local-name()='autoFilter']").GetAttribute('ref') -eq $range) 'Detail autofilter range'
         Assert-True ($files.SelectSingleNode("//*[local-name()='pane']").GetAttribute('ySplit') -eq '5') 'Freeze headings'
@@ -63,9 +64,11 @@ $dir = Join-Path ([IO.Path]::GetTempPath()) ('work-track-excel-' + [guid]::NewGu
 try {
     [void][IO.Directory]::CreateDirectory($dir)
     [WorkTrack.ExcelReportHarness]::MakeReports($dir)
-    Verify-Workbook (Join-Path $dir 'WorkTrack-Example.xlsx') 5 5 'B5:X10' $false
-    Verify-Workbook (Join-Path $dir 'Filtered.xlsx') 2 5 'B5:X7' $false
-    Verify-Workbook (Join-Path $dir 'Empty.xlsx') 0 5 'B5:X5' $true
+    Verify-Workbook (Join-Path $dir 'WorkTrack-Example.xlsx') 5 5 'B5:X10' 'Completed*'
+    Verify-Workbook (Join-Path $dir 'Filtered.xlsx') 2 5 'B5:X7' 'Completed*'
+    Verify-Workbook (Join-Path $dir 'Empty.xlsx') 0 5 'B5:X5' 'Cancelled*partial*'
+    Verify-Workbook (Join-Path $dir 'Preview.xlsx') 2 5 'B5:X7' 'Preview*partial*'
+    Verify-Workbook (Join-Path $dir 'FinishedEarly.xlsx') 1 5 'B5:X6' 'Discovery stopped*partial*'
     if ($env:GITHUB_ACTIONS -eq 'true') {
         $artifactDir = Join-Path $base 'artifacts'
         [void][IO.Directory]::CreateDirectory($artifactDir)
